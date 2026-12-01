@@ -53,5 +53,7 @@ def test_cmake_toolchain(config: Config) -> None:
     text = render_toolchain(env)
     assert f'set(CMAKE_CXX_COMPILER "{env.cxx}")'.replace("\\", "/") in text
     assert 'set(CMAKE_CXX_FLAGS_INIT "")' in text
-    assert "static-libstdc++" in text
+    assert "static-libgcc" in text
+    if not config.platform.is_macos:  # macOS uses the system libc++
+        assert "static-libstdc++" in text
     assert f'list(PREPEND CMAKE_PREFIX_PATH "{env.conda_prefix}")'.replace("\\", "/") in text

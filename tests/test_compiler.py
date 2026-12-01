@@ -42,7 +42,14 @@ def test_discover_toolchain(tmp_path: Path, config: Config) -> None:
 
 
 def test_runtime_flags(config: Config) -> None:
-    assert "-static-libstdc++" in runtime_flags(config.platform, "static")
+    flags = runtime_flags(config.platform, "static")
+    assert "-static-libgcc" in flags
+    if config.platform.is_macos:
+        # conda-forge GCC on macOS uses the system libc++, so libstdc++ is not
+        # linked statically there.
+        assert flags == ["-static-libgcc"]
+    else:
+        assert "-static-libstdc++" in flags
     assert runtime_flags(config.platform, "shared") == []
     if config.platform.is_linux:
         assert any("$ORIGIN/../lib" in flag for flag in runtime_flags(config.platform, "bundle"))

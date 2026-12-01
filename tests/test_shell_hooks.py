@@ -101,12 +101,25 @@ def _dead_pid() -> int:
     return proc.pid
 
 
+_SYNTHETIC_SHELL_PIDS = frozenset({111, 222})
+
+
 @pytest.fixture
 def live_shells(monkeypatch: pytest.MonkeyPatch) -> set[int]:
-    """Pretend pids 111 and 222 are live shells (the real ones are not)."""
-    live = {111, 222}
+    """Pretend the synthetic pids 111 and 222 are live shells.
+
+    The real probe is kept for every other pid (other tests use ``os.getpid()``
+    and spawned children), but the synthetic ids never fall through to it: on
+    shared CI runners a process with such a low pid really does exist, which
+    would make a "the shell exited" step silently keep the snapshot.
+    """
+    live = set(_SYNTHETIC_SHELL_PIDS)
     real = state.pid_alive
-    monkeypatch.setattr(state, "pid_alive", lambda pid: pid in live or real(pid))
+    monkeypatch.setattr(
+        state,
+        "pid_alive",
+        lambda pid: pid in live if pid in _SYNTHETIC_SHELL_PIDS else real(pid),
+    )
     return live
 
 

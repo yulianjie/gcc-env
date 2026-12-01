@@ -559,7 +559,11 @@ def test_find_runtime_library_is_case_insensitive_on_windows(
 
     found = find_runtime_library(harness.env, "LIBSTDC++-6.DLL")
 
-    assert found == (harness.lib_dir / "libstdc++-6.dll").resolve()
+    assert found is not None
+    assert found.parent.resolve() == harness.lib_dir.resolve()
+    # On Linux/Windows the on-disk spelling is returned; on a case-insensitive
+    # filesystem (macOS) ``resolve()`` keeps the requested spelling instead.
+    assert found.name.lower() == "libstdc++-6.dll"
     assert find_runtime_library(harness.env, "missing.dll") is None
 
 

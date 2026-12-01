@@ -100,8 +100,9 @@ def test_gxx_does_not_fall_back_to_c_compiler(capsys, installed_env) -> None:
     printed = capsys.readouterr().out.strip()
     assert printed.startswith(_q(installed_env.cxx))
     assert str(installed_env.cc) not in printed
-    # Linking a C++ program with the *static* policy must add the libstdc++ flags.
-    assert "-static-libstdc++" in printed
+    # Linking a C++ program with the *static* policy must add the runtime flags
+    # (-static-libgcc on every platform; macOS uses the system libc++).
+    assert "-static-libgcc" in printed
 
 
 def test_gxx_via_main_routes_to_cxx(capsys, installed_env) -> None:
