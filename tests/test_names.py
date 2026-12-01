@@ -46,7 +46,7 @@ def test_invalid_gcc_spec(spec: str) -> None:
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        ([], True),
+        ([], False),
         (["-O2", "main.cpp", "-o", "app"], True),
         (["-c", "main.cpp"], False),
         (["-E", "main.cpp"], False),

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .errors import EnvError
 from .platforms import Platform
-from .util import executable, run_capture
+from .util import executable, run_capture, warn
 
 _C_RE = re.compile(r"^(?:(?P<target>.+?)-)?(?:gcc|cc)(?P<suffix>-\d+(?:\.\d+)*)?$")
 _CXX_RE = re.compile(r"^(?:(?P<target>.+?)-)?(?:g\+\+|c\+\+)(?P<suffix>-\d+(?:\.\d+)*)?$")
@@ -328,22 +328,74 @@ _COMPILE_ONLY_FLAGS = (
     "-print-prog-name",
 )
 
+# Driver queries carry their argument after "=" (-print-file-name=libstdc++.so,
+# -print-prog-name=ld) or have no exact form worth enumerating
+# (-print-libgcc-file-name, -print-multiarch, -dumpfullversion, ...). None of
+# them links, and -print-libgcc-file-name in particular answers libgcc.a
+# instead of libgcc_s.so once -static-libgcc is on the command line, which
+# would mislead autoconf/CMake probes.
+_QUERY_PREFIXES = ("-print-", "-dump")
+
+# Linker options that only print information and exit.
+_LINKER_QUERY_FLAGS = ("-Wl,--version", "-Wl,-v")
+
+# Partial link (ld -r): the relocatable output is linked again later, so it
+# must not soak up static runtime libraries now.
+_PARTIAL_LINK_FLAGS = ("-r",)
+
 
 def is_link_invocation(args: list[str]) -> bool:
+    """Return True when the driver would link a binary for *args*.
+
+    Bare ``g++`` with no arguments links nothing. Compile-only (-c/-S/-E),
+    dependency generation (-M*), driver queries (-print-*/-dump*), linker
+    version queries, and relocatable partial links (-r) do not link either.
+    """
+    if not args:
+        return False
     for arg in args:
-        if arg in _COMPILE_ONLY_FLAGS:
+        if arg in _COMPILE_ONLY_FLAGS or arg in _LINKER_QUERY_FLAGS:
+            return False
+        if arg in _PARTIAL_LINK_FLAGS or arg.startswith(_QUERY_PREFIXES):
             return False
         if arg.startswith("-M") and not arg.startswith("-m"):
             return False
     return True
 
 
+# Any of these asks the driver to produce a shared library (or to link
+# libgcc as a shared object, which has the same requirements).
+_SHARED_FLAGS = frozenset({"-shared", "-Wl,-shared", "-shared-libgcc"})
+
+
+def is_shared_target(args: list[str]) -> bool:
+    """Return True when *args* build a shared library rather than a program."""
+    return any(arg in _SHARED_FLAGS for arg in args)
+
+
 def runtime_flags(platform: Platform, runtime: str, *, shared: bool = False) -> list[str]:
+    """Return the link flags that implement *runtime* on *platform*.
+
+    ``shared=True`` means the link produces a shared library. GCC documents
+    that shared libraries must be linked with ``-shared-libgcc`` so exceptions
+    can unwind across library boundaries; a statically linked libstdc++/libgcc
+    embedded in every ``.so`` keeps ``type_info`` private and breaks
+    ``dynamic_cast``/``catch`` across libraries (the classic Python extension
+    and plugin failure). The ``static`` policy therefore injects nothing for
+    shared targets on every platform.
+    """
     if runtime == "static":
-        if platform.is_windows and not shared:
+        if shared:
+            return []
+        if platform.is_windows:
             # A fully static MinGW runtime removes the libstdc++/libgcc/
             # libwinpthread DLL dependencies altogether.
             return ["-static", "-static-libstdc++", "-static-libgcc"]
+        if platform.is_macos:
+            # conda-forge's macOS GCC uses the system libc++ as its C++
+            # library, so there is no libstdc++.a to fold in; only libgcc is
+            # linked statically.
+            return ["-static-libgcc"]
         return ["-static-libstdc++", "-static-libgcc"]
     if runtime == "bundle":
         if platform.is_macos:
@@ -371,6 +423,13 @@ def build_command(
         compiler = env.cxx if language == "c++" else env.cc
     flags: list[str] = []
     if is_link_invocation(args):
-        shared = any(arg in {"-shared", "-Wl,-shared"} for arg in args)
+        shared = is_shared_target(args)
         flags = runtime_flags(env.config.platform, selected, shared=shared)
+        if shared and runtime is not None and selected == "static":
+            # Only warn when the caller asked for "static" explicitly; the
+            # environment's default policy silently does the right thing.
+            warn(
+                "static runtime is not applied to shared library targets; "
+                "use --runtime shared or bundle, or remove -shared"
+            )
     return [str(compiler), *flags, *args]
