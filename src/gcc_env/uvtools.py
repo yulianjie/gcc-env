@@ -21,12 +21,17 @@ class Uv:
         env["UV_PYTHON_INSTALL_DIR"] = str(self.config.uv_python_dir)
         env["UV_NO_MODIFY_PATH"] = "1"
         env.setdefault("UV_PYTHON_DOWNLOADS", "automatic")
+        # ge manages its own interpreters under ~/.ge/python; never let uv pick up
+        # a system Python (an explicit user setting still wins).
+        env.setdefault("UV_PYTHON_PREFERENCE", "only-managed")
         return env
 
     def venv(self, destination: Path, python: str) -> Path:
         destination.parent.mkdir(parents=True, exist_ok=True)
+        timeout = self.config.defaults.venv_timeout
         command = [
             self.uv,
+            "--no-config",
             "venv",
             "--seed",
             "--python",
@@ -34,15 +39,17 @@ class Uv:
             str(destination),
         ]
         step(f"creating uv virtual environment (Python {python})")
-        run_stream(command, env=self._env())
+        run_stream(command, env=self._env(), timeout=timeout)
         return self.python(destination)
 
     def pip_install(self, venv: Path, packages: list[str]) -> None:
         if not packages:
             return
         python = self.python(venv)
+        timeout = self.config.defaults.venv_timeout
         command = [
             self.uv,
+            "--no-config",
             "pip",
             "install",
             "--python",
@@ -50,13 +57,13 @@ class Uv:
             *packages,
         ]
         step(f"installing Python tooling with uv: {', '.join(packages)}")
-        run_stream(command, env=self._env())
+        run_stream(command, env=self._env(), timeout=timeout)
 
     def pip_list(self, venv: Path) -> dict[str, str]:
         python = self.python(venv)
         try:
             result = run_capture(
-                [self.uv, "pip", "list", "--python", str(python), "--format=json"],
+                [self.uv, "--no-config", "pip", "list", "--python", str(python), "--format=json"],
                 env=self._env(),
                 timeout=60,
             )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -18,6 +19,10 @@ class Defaults:
     python: str
     runtime: str
     tools: tuple[str, ...]
+    # Seconds before a hung conda solve / uv venv or pip step is killed. `create`
+    # holds the global lock for the whole time, so these must stay finite.
+    solve_timeout: float = 3600.0
+    venv_timeout: float = 900.0
 
 
 def _platform_defaults(platform: Platform) -> Defaults:
@@ -38,6 +43,21 @@ def _platform_defaults(platform: Platform) -> Defaults:
         runtime="static",
         tools=("cmake", "ninja"),
     )
+
+
+def _timeout(section: dict, key: str, env_name: str, default: float) -> float:
+    """Read one timeout (env var wins over ``[defaults]``); it must be positive and finite."""
+    raw = os.environ.get(env_name) or section.get(key, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise UsageError(f"{key} must be a number") from exc
+    if not (value > 0 and math.isfinite(value)):
+        raise UsageError(
+            f"{key} must be a positive number of seconds, got {raw!r}",
+            hint=f"Check [defaults].{key} in config.toml or the {env_name} variable.",
+        )
+    return value
 
 
 @dataclass
@@ -195,25 +215,35 @@ class Config:
                 Path(str(configured)).expanduser().resolve() if configured else root_path / "mamba"
             )
 
-        timeout_value = os.environ.get("GE_DOWNLOAD_TIMEOUT") or section.get("download_timeout", 60)
-        try:
-            timeout = float(timeout_value)
-        except (TypeError, ValueError) as exc:
-            raise UsageError("download_timeout must be a number") from exc
+        download_timeout = _timeout(section, "download_timeout", "GE_DOWNLOAD_TIMEOUT", 60.0)
+        solve_timeout = _timeout(
+            section, "solve_timeout", "GE_SOLVE_TIMEOUT", defaults.solve_timeout
+        )
+        venv_timeout = _timeout(section, "venv_timeout", "GE_VENV_TIMEOUT", defaults.venv_timeout)
 
         config = cls(
             root=root_path,
             platform=platform,
-            defaults=Defaults(gcc, sysroot, python, runtime, tools),
+            defaults=Defaults(
+                gcc,
+                sysroot,
+                python,
+                runtime,
+                tools,
+                solve_timeout=solve_timeout,
+                venv_timeout=venv_timeout,
+            ),
             channels=channels,
             mamba_root=mamba_root,
-            download_timeout=timeout,
+            download_timeout=download_timeout,
             conda_packages={},
         )
         return config
 
     # -- display ------------------------------------------------------
     def as_dict(self) -> dict:
+        from .bootstrap import describe  # lazy: bootstrap imports this module
+
         return {
             "root": str(self.root),
             "platform": {
@@ -231,5 +261,8 @@ class Config:
             "channels": list(self.channels),
             "mamba_root": str(self.mamba_root),
             "download_timeout": self.download_timeout,
+            "solve_timeout": self.defaults.solve_timeout,
+            "venv_timeout": self.defaults.venv_timeout,
             "config_file": str(self.config_path),
+            "bootstrap": describe(self.platform),
         }
