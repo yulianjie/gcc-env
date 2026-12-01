@@ -48,11 +48,16 @@ system compiler, ABI-incompatible `libstdc++`, and build scripts that cache
 ## Requirements
 
 - Python **3.11+** (to run `ge` itself)
-- Network access to conda-forge and GitHub for the first bootstrap
+- Network access for the first bootstrap: **conda-forge** (the GCC toolchain),
+  **micro.mamba.pm** (the micromamba release), **GitHub** (uv releases and, when
+  uv has to download one, CPython builds), and **pypi.org** (the `pip` seed and
+  build tools such as cmake/ninja)
 - ~1 GB disk space per toolchain (shared package caches reduce this)
 
-`ge` downloads its own **micromamba** and (if missing) **uv** into `~/.ge/bin`.
-You do not need conda, Mamba, or a system GCC installed.
+`ge` uses the first **micromamba** and **uv** it finds: the `GE_MICROMAMBA`/
+`GE_UV` variables, then a private copy in `~/.ge/bin`, then `PATH`. Only when
+none of these provides the tool does it download the pinned release into
+`~/.ge/bin`. You do not need conda, Mamba, or a system GCC installed.
 
 ## Installation
 
@@ -71,7 +76,7 @@ uv tool install "git+https://github.com/yulianjie/gcc-env"
 Or from a release wheel:
 
 ```console
-uv tool install ./gcc_env-0.1.0-py3-none-any.whl
+uv tool install ./gcc_env-<version>-py3-none-any.whl
 ```
 
 Verify:
@@ -81,10 +86,22 @@ ge --version
 ge bootstrap
 ```
 
+### Bootstrap downloads are pinned and verified
+
+When `ge` does have to download an engine, it fetches a **pinned** release —
+uv 0.13.10 and micromamba 2.10.0 by default — and verifies the archive against
+a SHA-256 digest before anything is extracted into `~/.ge/bin`; a truncated or
+tampered download is deleted. To use a mirror or another release, set
+`GE_UV_URL` and/or `GE_UV_VERSION` (likewise `GE_MICROMAMBA_*`) **together
+with** the matching `GE_UV_SHA256`/`GE_MICROMAMBA_SHA256`: an override without
+a checksum is refused before any network access. Non-`https://` URLs are
+refused as well unless `GE_ALLOW_INSECURE_BOOTSTRAP_URL=1` (isolated networks
+only). `ge config` shows the effective pins, checksums, and overrides.
+
 ## Quick start
 
 ```console
-# Download uv/micromamba, create "default" (GCC 14 on Linux/Windows,
+# Locate uv/micromamba, create "default" (GCC 14 on Linux/Windows,
 # GCC 15 on macOS) with Python 3.12 + cmake + ninja, and select it.
 ge setup
 
@@ -132,8 +149,8 @@ Invoke-Expression ((ge shell-init --shell powershell) -join [Environment]::NewLi
 
 On Windows, `ge shell-init --install` writes both the PowerShell 7 profile
 (`Documents\PowerShell\...`) and the Windows PowerShell 5.1 profile
-(`Documents\WindowsPowerShell\...`). If `ge activate` still says “Shell
-integration is not active”, the current terminal predates the installation, or
+(`Documents\WindowsPowerShell\...`). If `ge activate` still says “This shell
+has no gcc-env hook”, the current terminal predates the installation, or
 was started with `-NoProfile`. Close/reopen it, or initialize the current
 session with:
 
@@ -166,34 +183,60 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 
 | Command | Description |
 | --- | --- |
-| `ge setup` | Bootstrap micromamba/uv, create and select the default environment. |
-| `ge bootstrap` | Download/verify micromamba and uv only. |
+| `ge setup` | Bootstrap micromamba/uv, create and select the default environment (`--name`, `--gcc`, `--sysroot`, `--python`, `--no-python`, `--tools`, `--runtime`, `--recreate`). |
+| `ge bootstrap` | Locate, download and verify micromamba and uv only (`--json`). |
 | `ge create [NAME]` | Create an environment (`--gcc`, `--sysroot`, `--python`, `--no-python`, `--tools`, `--runtime`, `--use`, `--force`). |
-| `ge list` / `ge ls` | List environments and show the current one. |
-| `ge info [NAME]` | Show compiler paths, versions, sysroot, Python, and conda packages. |
+| `ge list` / `ge ls` | List environments and show the current one (`--json`). |
+| `ge info [NAME]` | Show compiler paths, versions, sysroot, Python, and conda packages (`--json`). |
 | `ge use NAME` / `ge switch` | Select the default environment for new commands. |
-| `ge current` | Print the current environment name. |
-| `ge remove NAME` | Delete an environment (asks for confirmation; `--yes` for scripts). |
-| `ge shell [NAME]` | Spawn a clean interactive shell with the toolchain activated. |
+| `ge current` | Print the current environment name (`--json`). |
+| `ge status` | Show shell activation, global activation, current default, and prompt state (`--json`). |
+| `ge remove NAME` / `ge rm` | Delete an environment. Asks for confirmation; `--yes`/`-y` for scripts. Non-interactive without `--yes` is an error (exit 2), never a silent cancel. |
+| `ge clean` | Reclaim disk space from caches and orphaned Python interpreters; installed environments are never touched (`--downloads`, `--uv`, `--pkgs`, `--python`, `--all`, `--dry-run`). |
+| `ge shell [NAME]` | Spawn a clean interactive shell with the toolchain activated (`--shell`, `--rc`, `--quiet`). |
 | `ge run [NAME] -- CMD` | Run one command with `CC`, `CXX`, `PATH`, and runtime paths set. |
-| `ge activate [NAME]` | Activate in the current shell and enable global auto-activation (`--session` for this shell only). |
-| `ge deactivate` | Restore the shell and disable global auto-activation (`--session` keeps it enabled). |
-| `ge status` | Show shell activation, global activation, current default, and prompt state. |
-| `ge shell-init` | Print the shell hook; `--install`/`--uninstall` manage the profile block. |
-| `ge cc` / `ge c++` | Invoke the environment C/C++ compiler with the runtime policy applied. |
-| `ge doctor [NAME]` | Check compiler, glibc target, libstdc++, RPATH, and uv tools. |
-| `ge bundle BINARY` | Copy a binary plus the required GCC runtime into a relocatable folder. |
-| `ge toolchain [NAME]` | Write a CMake toolchain file (`--print` for stdout). |
-| `ge config` | Show effective defaults, channels, and paths. |
+| `ge activate [NAME]` | Activate in the current shell and enable global auto-activation (`--session` for this shell only; `--shell`, `--print-code`). |
+| `ge deactivate` | Restore the shell and disable global auto-activation (`--session` keeps it enabled; `--shell`, `--print-code`). |
+| `ge shell-init` | Print the shell hook; `--install`/`--uninstall` manage the profile block (`--shell`, `--profile`). |
+| `ge cc` / `ge c++` | Invoke the environment C/C++ compiler with the runtime policy applied (`ge gcc`/`ge g++` are aliases). |
+| `ge doctor [NAME]` | Check compiler, glibc target, libstdc++, RPATH, and uv tools (`--binary`, `--target-glibc`, `--runtime`, `--json`). |
+| `ge bundle BINARY` | Copy a binary plus the required GCC runtime into a relocatable folder (`--dest`, `--env`, `--force`). |
+| `ge toolchain [NAME]` | Write a CMake toolchain file (`--output`, `--print` for stdout, `--runtime`). |
+| `ge config` | Show effective defaults, timeouts, bootstrap pins/overrides, channels, and paths (`--json`). |
+| `ge version` | Print the gcc-env version (`--json`). |
 
-Use `ge COMMAND --help` for details.
+Use `ge COMMAND --help` for details. A few options deserve a note:
+
+- `ge shell` starts bash/zsh/fish without their startup files by default;
+  `--rc` loads them, `--shell` picks the executable (`bash`, `zsh`, `fish`,
+  `sh`, `pwsh`, `powershell`, `cmd`, or a path), and `--quiet` skips the banner.
+- `ge activate`/`ge deactivate` refuse to print code to an interactive terminal
+  without the hook; `--print-code` prints it anyway (`--shell` selects the
+  dialect). `ge shell-init --profile PATH` overrides the profile file that
+  `--install`/`--uninstall` edit.
+- `ge doctor --runtime` and `ge toolchain --runtime` override the environment's
+  policy for the probe/toolchain file; `ge toolchain --output PATH` selects
+  the destination instead of `~/.ge/envs/NAME/ge-toolchain.cmake`.
+- `ge bundle --force` replaces only `bin/` and `lib/` inside an existing
+  destination and leaves every other file there untouched. The destination is
+  refused when it is — or contains — your home directory, the current
+  directory, a filesystem root, the gcc-env root, an environment directory, or
+  the directory holding the binary.
+- `ge clean` removes what `ge` keeps on purpose; at least one selector is
+  required: `--downloads` deletes `~/.ge/cache/downloads/*`, `--uv` runs
+  `uv cache clean`, `--pkgs` runs `micromamba clean --all --yes` (which is why
+  `ge remove` suggests it), `--python` deletes interpreters under
+  `~/.ge/python/` that no `envs/*/venv/pyvenv.cfg` references any more,
+  `--all` does all of them, and `--dry-run` only lists what would go.
 
 ## How it works
 
 ```text
 ~/.ge/
-├── bin/                 # private micromamba, sometimes uv
-├── cache/               # downloads and uv cache
+├── bin/                 # private micromamba and uv (downloaded only if not found)
+├── cache/
+│   ├── downloads/       # bootstrap archives for uv and micromamba
+│   └── uv/              # uv cache
 ├── python/              # uv-managed Python interpreters
 ├── mamba/               # micromamba root prefix and package cache
 ├── envs/
@@ -201,21 +244,28 @@ Use `ge COMMAND --help` for details.
 │       ├── conda/       # conda-forge GCC, binutils, sysroot, patchelf
 │       ├── venv/        # uv venv with cmake/ninja (per toolchain)
 │       ├── bin/         # c/cc/gcc/c++/g++ shims for bare compiler names
-│       └── env.json     # exact resolved versions and paths
+│       ├── ge-toolchain.cmake  # written by `ge toolchain`
+│       └── env.json     # exact resolved versions, paths, and the explicit conda lock
 ├── state/               # per-shell activation snapshots for ge deactivate
+├── active               # name of the globally auto-activated environment
 ├── current              # name of the selected environment
+├── .lock                # mutex held by commands that mutate ~/.ge
 └── config.toml          # optional defaults
 ```
 
 `ge create` does three things:
 
-1. Downloads micromamba (once) and runs a conda solve against **conda-forge**
-   with an explicit toolchain package, for example on Linux:
+1. Locates micromamba (`GE_MICROMAMBA`, `~/.ge/bin`, `PATH`, or one pinned
+   download) and runs a conda solve against **conda-forge** with an explicit
+   toolchain package, for example on Linux:
 
-   ```text
-   gcc_linux-64=13.3.0  gxx_linux-64=13.3.0
-   sysroot_linux-64=2.17  patchelf
-   ```
+    ```text
+    gcc_linux-64=13.3.0  gxx_linux-64=13.3.0
+    sysroot_linux-64=2.17  patchelf
+    ```
+
+   The solved prefix is recorded in `env.json` (`conda.packages` and the
+   reproducible `micromamba list --explicit` lock in `conda.explicit`).
 
 2. Discovers the actual compiler executables from the prefix (including the
    target-prefixed names used by conda-forge).
@@ -254,6 +304,27 @@ ge deactivate --session
 Set `GE_NO_AUTO_ACTIVATE=1` in a shell to skip global auto-activation for that
 shell.
 
+The `(NAME)` prefix is a plain `PS1` prepend, so prompt frameworks that rebuild
+their prompt themselves (starship, powerlevel10k, ...) do not see it. For those,
+`ge activate` exports `GE_PROMPT_MODIFIER` — `"(gcc13) "` with a trailing space,
+unset again by `ge deactivate`:
+
+```toml
+# starship.toml
+[env_var.GE_PROMPT_MODIFIER]
+format = "[$env_value]($style)"
+style = "bold green"
+```
+
+```console
+# bash: a custom PS1 that reads it at prompt time
+PS1='${GE_PROMPT_MODIFIER}\u@\h:\w\$ '
+```
+
+Without the shell hook (the `eval` fallback) nothing re-injects the session
+id, so `ge activate` exports `GE_SESSION` (a uuid) instead; its snapshot under
+`~/.ge/state/` is reclaimed by the 7-day expiry.
+
 ### Why micromamba *and* uv?
 
 They solve different problems. conda-forge supplies the native GCC toolchain,
@@ -278,7 +349,7 @@ often breaks other applications. `ge` gives you three explicit policies:
 
 | Policy | What happens | Best for |
 | --- | --- | --- |
-| `static` (default) | Adds `-static-libstdc++ -static-libgcc` when linking. The resulting binary has no libstdc++ dependency. On Windows it also uses `-static`. | Shipping standalone tools; maximum compatibility. |
+| `static` (default) | Adds `-static-libstdc++ -static-libgcc` when linking (`-static` too on Windows; only `-static-libgcc` on macOS, where conda-forge's GCC uses the system libc++). Shared-library targets (`-shared`) get no static runtime, because GCC links those with `-shared-libgcc` by default so exceptions unwind across library boundaries; an explicit `--runtime static` combined with `-shared` prints a warning. | Shipping standalone tools; maximum compatibility. |
 | `shared` | Normal dynamic linking. conda's GCC adds an RPATH to the environment's `lib`, so it runs locally. | Debugging, plugins, shared-library-heavy projects. |
 | `bundle` | Dynamic linking plus a relative RPATH (`$ORIGIN/../lib` on Linux, `@loader_path/../lib` on macOS). Then `ge bundle` copies the exact runtime libraries. | Applications that must ship their C++ runtime but stay dynamically linked. |
 
@@ -325,6 +396,13 @@ ge doctor gcc13 --binary ./app --target-glibc 2.17 --json
 - MinGW runtime DLL dependencies on Windows;
 - missing Python/uv tooling.
 
+The `GLIBC_*`/`GLIBCXX_*`/`CXXABI_*` requirements are read from the binary's
+version-needs section with `readelf`. When `readelf` is unavailable (or the
+section is missing), they are extracted heuristically from the raw bytes and
+may be *higher* than the real requirement, so `ge doctor` reports those lines
+as `warn` rather than `ok`, and `--json` carries `version_source`
+(`readelf`, `raw-scan`, or `none`).
+
 ### Creating a portable bundle
 
 ```console
@@ -337,10 +415,21 @@ find ./dist
 # dist/lib/libgcc_s.so.1
 ```
 
+`ge bundle` copies the binary into `bin/` and then the **transitive closure**
+of its dependencies — `DT_NEEDED` on ELF, `LC_LOAD_DYLIB` on Mach-O, the import
+table on PE — into `lib/` (next to the `.exe` on Windows), re-inspecting every
+copied library so nothing is missed. System libraries (glibc, `libc++`, the
+Windows system/UCRT DLLs) are the boundary. Each copied library gets its
+RPATH/install name rewritten to point at its siblings: `$ORIGIN` on Linux,
+`@rpath/<name>` plus `@loader_path` on macOS. A non-system dependency that is
+not in the environment is reported with a `warn` and must be provided by the
+target system.
+
 On Linux, `ge bundle` uses `patchelf` (installed in the environment) to replace
 the absolute development RPATH with `$ORIGIN/../lib`. On macOS it uses
 `install_name_tool` and ad-hoc codesigning when available. On Windows it copies
-the required MinGW DLLs next to the `.exe`.
+the required MinGW DLLs next to the `.exe`. `--force` replaces only `bin/` and
+`lib/` inside an existing destination (see [Commands](#commands)).
 
 ## CMake
 
@@ -357,11 +446,13 @@ ge run gcc13 -- cmake --build build
 ```
 
 The environment's venv provides `cmake` and `ninja`, so no system CMake is
-required.
+required. The static flags go into `CMAKE_EXE_LINKER_FLAGS_INIT` and
+`CMAKE_MODULE_LINKER_FLAGS_INIT`; `CMAKE_SHARED_LINKER_FLAGS_INIT` stays empty
+for the same reason `-shared` targets get no static runtime (see above).
 
 ## Configuration
 
-Optional `~/.ge/config.toml`:
+Optional `~/.ge/config.toml` (all timeouts are in seconds):
 
 ```toml
 [defaults]
@@ -371,10 +462,13 @@ python = "3.12"
 runtime = "static"   # static | shared | bundle
 tools = ["cmake", "ninja"]
 channels = ["conda-forge"]
-download_timeout = 60
+mamba_root = "~/.ge/mamba"  # default: <GE_ROOT>/mamba
+download_timeout = 60   # bootstrap downloads (GE_DOWNLOAD_TIMEOUT)
+solve_timeout = 3600    # conda solve; `ge create` holds the lock meanwhile (GE_SOLVE_TIMEOUT)
+venv_timeout = 900      # each uv venv / uv pip install step (GE_VENV_TIMEOUT)
 ```
 
-Common environment variables:
+Common environment variables (they override `config.toml`):
 
 | Variable | Meaning |
 | --- | --- |
@@ -382,15 +476,35 @@ Common environment variables:
 | `GE_GCC`, `GE_SYSROOT`, `GE_PYTHON`, `GE_RUNTIME` | Override defaults. |
 | `GE_CONDA_CHANNELS` | Comma-separated channel URLs; useful for mirrors. |
 | `GE_MAMBA_ROOT` | micromamba root/cache directory. |
-| `GE_UV`, `GE_MICROMAMBA` | Use specific external binaries. |
-| `GE_UV_URL`, `GE_MICROMAMBA_URL` | Override bootstrap download URLs. |
-| `GE_DOWNLOAD_TIMEOUT` | Bootstrap/network timeout in seconds. |
+| `GE_DOWNLOAD_TIMEOUT` | Timeout in seconds for bootstrap downloads (default 60). |
+| `GE_SOLVE_TIMEOUT` | Timeout in seconds for the conda solve (default 3600). |
+| `GE_VENV_TIMEOUT` | Timeout in seconds for each uv venv / `uv pip install` step (default 900). |
+| `GE_UV`, `GE_MICROMAMBA` | Use specific external binaries; skips the `~/.ge/bin`/`PATH` lookup. |
+| `GE_UV_URL`, `GE_MICROMAMBA_URL` | Override bootstrap download URLs; require the matching `*_SHA256`. |
+| `GE_UV_VERSION`, `GE_MICROMAMBA_VERSION` | Override the pinned bootstrap version; requires the matching `*_SHA256`. |
+| `GE_UV_SHA256`, `GE_MICROMAMBA_SHA256` | Expected SHA-256 of the bootstrap archive (64 hex digits; a `sha256:` prefix is accepted). |
+| `GE_ALLOW_INSECURE_BOOTSTRAP_URL` | `1` allows non-`https://` bootstrap URLs (isolated networks only). |
+| `GE_NO_AUTO_ACTIVATE` | Set to `1` in a shell to skip global auto-activation there. |
+| `GE_PROMPT_MODIFIER` | Exported by `ge activate` as `"(name) "` for prompt frameworks (see [Global activation and prompts](#global-activation-and-prompts)); unset by `ge deactivate`. |
 | `NO_COLOR` / `GE_NO_COLOR` | Disable ANSI colors. |
+
+`GE_ENV`, `GE_GCC_VERSION`, `GE_ACTIVE`, `GE_SHELL` and `GE_SESSION` are set
+by `ge` and the shell hook rather than by you, and need no configuration:
+`GE_ENV`/`GE_GCC_VERSION` name the active environment and compiler,
+`GE_ACTIVE=1` marks an activated shell (a non-exported shell variable in POSIX
+shells), `GE_SHELL` names the shell dialect — injected per call by the hook, or
+set manually to override detection for `ge activate`/`ge deactivate`/`ge
+shell-init` — and `GE_SESSION` identifies the shell's snapshot under
+`~/.ge/state/`: the shell's pid, injected for the call only and never exported,
+in hook mode; an exported uuid in the `eval` fallback.
 
 ### Using a conda mirror
 
-`ge` passes channels explicitly and uses `--no-rc`, so a user `.condarc` cannot
-silently change the solve. Point it at a mirror explicitly:
+`ge` passes channels explicitly and uses `--no-rc`, and it strips every
+`CONDA_*`/`MAMBA_*` variable (`CONDA_SUBDIR`, `CONDA_SOLVER`, `CONDA_OVERRIDE_*`,
+...) from the solver's environment, so neither a user `.condarc` nor an
+activated conda shell can silently change the solve. Point it at a mirror
+explicitly:
 
 ```console
 GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge create gcc13
@@ -411,9 +525,13 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
   Use `--gcc 15.2.0` or newer explicitly; older GCC versions are not available
   for macOS from conda-forge.
 - `arm64` and `x86_64` are supported.
-- The static runtime policy is the default. Use `ge bundle` for dynamically
-  linked applications; `install_name_tool` and `codesign` require Xcode command
-  line tools.
+- The `static` runtime policy is the default. conda-forge's GCC links against
+  the system **libc++** (there is no conda `libstdc++` on macOS), so `static`
+  only adds `-static-libgcc` here. `ge doctor` does not flag `libc++.1.dylib`;
+  it only warns when `libstdc++.6.dylib` (a non-default runtime) or `libgcc_s`
+  dylibs remain.
+- `ge bundle` works for dynamically linked applications; `install_name_tool`
+  and `codesign` require Xcode command line tools.
 
 ### Windows
 
@@ -438,11 +556,12 @@ The repository contains:
   optionally publish to PyPI when the `PYPI_PUBLISH` repository variable and
   `PYPI_API_TOKEN` secret are configured.
 
-Create a release:
+Create a release (the version lives in `src/gcc_env/__init__.py` and is read
+from there by hatchling):
 
 ```console
-git tag v0.1.0
-git push origin v0.1.0
+git tag v<version>
+git push origin v<version>
 ```
 
 ## Development
@@ -457,22 +576,33 @@ uv run pytest -m integration   # network + several hundred MB
 ```
 
 The integration tests create real environments (`ge-it-*`) under `~/.ge` and
-remove them afterward. Set `GE_INTEGRATION_ROOT` to use another root.
+remove them afterward. `GE_INTEGRATION_ROOT` exists only for them: it points
+the integration tests at another root (falling back to `GE_ROOT`) and is not
+read by `ge` itself.
 
 Project layout:
 
 ```text
 src/gcc_env/
-├── cli.py          # argparse CLI and manual parsers for cc/c++/run
-├── envs.py         # environment metadata, create/remove/use
-├── compiler.py     # conda specs, compiler discovery, runtime flags
-├── conda.py        # micromamba wrapper
-├── uvtools.py      # uv venv + pip integration
-├── activation.py   # environment variables and shell snippets
-├── runtime.py      # ELF/PE/Mach-O inspection, ge doctor
-├── bundle.py       # relocatable runtime bundling
-├── cmake.py        # CMake toolchain generation
-└── bootstrap.py    # micromamba/uv download and verification
+├── __init__.py      # package metadata; the single source of the version
+├── __main__.py      # `python -m gcc_env`
+├── cli.py           # argparse CLI and manual parsers for cc/c++/run
+├── config.py        # ~/.ge layout, config.toml, defaults and timeouts
+├── platforms.py     # platform/arch detection; conda and uv target names
+├── errors.py        # exception types with user-facing exit codes
+├── util.py          # terminal output, safe extraction, downloads, file lock
+├── bootstrap.py     # pinned micromamba/uv lookup, download, SHA-256 check
+├── conda.py         # micromamba wrapper: isolated, --no-rc conda solve
+├── uvtools.py       # uv venv + pip integration with isolated caches
+├── compiler.py      # conda specs, compiler discovery, runtime link flags
+├── envs.py          # env.json metadata; transactional create/remove/use
+├── activation.py    # toolchain environment variables and shell snippets
+├── shellinit.py     # shell hook rendering and profile install/uninstall
+├── state.py         # per-shell activation snapshots and their pruning
+├── runtime.py       # ELF/PE/Mach-O inspection, ge doctor
+├── bundle.py        # relocatable bundling: dependency closure, RPATH rewrite
+├── cmake.py         # CMake toolchain generation
+└── clean.py         # ge clean: reclaim caches and orphaned interpreters
 ```
 
 ## Limitations

@@ -1,6 +1,7 @@
 # gcc-env（`ge`）
 
 [![CI](https://github.com/yulianjie/gcc-env/actions/workflows/ci.yml/badge.svg)](https://github.com/yulianjie/gcc-env/actions/workflows/ci.yml)
+[![Release](https://github.com/yulianjie/gcc-env/actions/workflows/release.yml/badge.svg)](https://github.com/yulianjie/gcc-env/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **基于 conda-forge 和 uv 的跨平台 GCC/C++ 工具链管理器。**
@@ -39,6 +40,20 @@ Linux 完全一致。
   `CXXABI_*` 符号需求，与目标 glibc 和系统 libstdc++ 比较，告诉你为什么会在
   目标机器上崩溃。
 
+## 环境要求
+
+- Python **3.11+**（运行 `ge` 本身）
+- 首次 bootstrap 需要联网访问：**conda-forge**（GCC 工具链）、
+  **micro.mamba.pm**（micromamba 发行版）、**GitHub**（uv 发行版；uv 需要下载
+  CPython 时也从这里获取）以及 **pypi.org**（`pip` 种子和 cmake/ninja 等构建
+  工具）
+- 每个工具链约 1 GB 磁盘空间（共享包缓存可以减少占用）
+
+`ge` 按顺序使用找到的第一个 **micromamba** 和 **uv**：先看 `GE_MICROMAMBA`/
+`GE_UV` 变量，再看 `~/.ge/bin` 中的私有副本，最后看 `PATH`。只有以上都没有
+时才会把钉住版本的发行版下载到 `~/.ge/bin`。不需要系统安装 conda、Mamba 或
+GCC。
+
 ## 安装
 
 推荐使用 uv 安装为独立工具：
@@ -56,16 +71,31 @@ uv tool install "git+https://github.com/yulianjie/gcc-env"
 或从 Release wheel 安装：
 
 ```console
-uv tool install ./gcc_env-0.1.0-py3-none-any.whl
+uv tool install ./gcc_env-<version>-py3-none-any.whl
 ```
 
-`ge` 会自动把 **micromamba** 和（必要时）**uv** 下载到 `~/.ge/bin`，不需要系统
-安装 conda、Mamba 或 GCC。
+验证：
+
+```console
+ge --version
+ge bootstrap
+```
+
+### Bootstrap 下载是钉住版本并校验的
+
+当 `ge` 确实需要下载引擎时，它只会获取**钉住**的发行版——默认 uv 0.13.10 和
+micromamba 2.10.0——并在任何内容解压到 `~/.ge/bin` 之前用 SHA-256 摘要校验
+压缩包；被截断或篡改的下载会被删除。要使用镜像或其他版本，请设置 `GE_UV_URL`
+和/或 `GE_UV_VERSION`（`GE_MICROMAMBA_*` 同理），并**同时**提供对应的
+`GE_UV_SHA256`/`GE_MICROMAMBA_SHA256`：没有校验和的覆盖会在任何网络访问之前
+被拒绝。非 `https://` 的 URL 同样会被拒绝，除非设置
+`GE_ALLOW_INSECURE_BOOTSTRAP_URL=1`（仅限隔离网络）。`ge config` 会显示生效
+的钉住版本、校验和与覆盖项。
 
 ## 快速开始
 
 ```console
-# 下载 uv/micromamba，创建默认环境（Linux/Windows 为 GCC 14，
+# 查找 uv/micromamba，创建默认环境（Linux/Windows 为 GCC 14，
 # macOS 为 GCC 15），包含 Python 3.12 + cmake + ninja，并设为当前环境。
 ge setup
 
@@ -98,19 +128,26 @@ ge deactivate
 eval "$(ge activate gcc13)"
 ```
 
+hook 是幂等的，可用 `ge shell-init --uninstall` 移除。`ge deactivate` 会恢复到
+该 shell 第一次激活前的环境，并把编译器 shim 从 `PATH` 移除。
+
+PowerShell 用户可以直接安装/打印 hook：
+
+```powershell
+ge shell-init --install
+Invoke-Expression ((ge shell-init --shell powershell) -join [Environment]::NewLine)
+```
+
 Windows 上 `ge shell-init --install` 会同时写入 PowerShell 7
 （`Documents\PowerShell\...`）和 Windows PowerShell 5.1
 （`Documents\WindowsPowerShell\...`）的 profile。如果 `ge activate` 仍提示
-“Shell integration is not active”，说明当前终端是在安装前打开的，或者启动时
+“This shell has no gcc-env hook”，说明当前终端是在安装前打开的，或者启动时
 带了 `-NoProfile`。关闭重开，或在当前会话执行：
 
 ```powershell
 Invoke-Expression ((ge shell-init --shell powershell) -join [Environment]::NewLine)
 ge activate gcc13
 ```
-
-hook 是幂等的，可用 `ge shell-init --uninstall` 移除。`ge deactivate` 会恢复到
-该 shell 第一次激活前的环境，并把编译器 shim 从 `PATH` 移除。
 
 其他常用命令：
 
@@ -136,52 +173,84 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 
 | 命令 | 说明 |
 | --- | --- |
-| `ge setup` | 下载 micromamba/uv，创建并选中默认环境。 |
-| `ge bootstrap` | 只下载/检查 micromamba 和 uv。 |
+| `ge setup` | 引导 micromamba/uv，创建并选中默认环境（`--name`、`--gcc`、`--sysroot`、`--python`、`--no-python`、`--tools`、`--runtime`、`--recreate`）。 |
+| `ge bootstrap` | 只查找、下载并校验 micromamba 和 uv（`--json`）。 |
 | `ge create [NAME]` | 创建环境（`--gcc`、`--sysroot`、`--python`、`--no-python`、`--tools`、`--runtime`、`--use`、`--force`）。 |
-| `ge list` / `ge ls` | 列出环境并标记当前环境。 |
-| `ge info [NAME]` | 显示编译器路径、版本、sysroot、Python 和 conda 包。 |
+| `ge list` / `ge ls` | 列出环境并标记当前环境（`--json`）。 |
+| `ge info [NAME]` | 显示编译器路径、版本、sysroot、Python 和 conda 包（`--json`）。 |
 | `ge use NAME` / `ge switch` | 切换默认环境。 |
-| `ge current` | 打印当前环境名。 |
-| `ge remove NAME` | 删除环境（默认需要确认，脚本中加 `--yes`）。 |
-| `ge shell [NAME]` | 打开已激活工具链的干净交互 shell。 |
-| `ge run [NAME] -- CMD` | 在环境中运行一条命令。 |
-| `ge activate [NAME]` | 在当前 shell 激活，并默认开启新 shell 的全局自动激活（`--session` 仅当前 shell）。 |
-| `ge deactivate` | 恢复环境并关闭全局自动激活（`--session` 保留全局激活）。 |
-| `ge status` | 显示 shell 激活、全局激活、当前默认环境和提示符状态。 |
-| `ge shell-init` | 打印/安装/卸载 shell hook（`--install`、`--uninstall`）。 |
-| `ge cc` / `ge c++` | 按运行时策略调用环境 C/C++ 编译器。 |
-| `ge doctor [NAME]` | 检查编译器、glibc 目标、libstdc++、RPATH 和 uv 工具。 |
-| `ge bundle BINARY` | 复制二进制和所需 GCC 运行库，生成可重定位目录。 |
-| `ge toolchain [NAME]` | 生成 CMake toolchain 文件（`--print` 输出到 stdout）。 |
-| `ge config` | 显示生效的默认值、channel 和路径。 |
+| `ge current` | 打印当前环境名（`--json`）。 |
+| `ge status` | 显示 shell 激活、全局激活、当前默认环境和提示符状态（`--json`）。 |
+| `ge remove NAME` / `ge rm` | 删除环境。默认需要确认，脚本中加 `--yes`/`-y`。非交互式且无 `--yes` 时会报错（exit 2），而不是静默取消。 |
+| `ge clean` | 回收缓存和孤立 Python 解释器占用的磁盘空间，不会触碰已安装的环境（`--downloads`、`--uv`、`--pkgs`、`--python`、`--all`、`--dry-run`）。 |
+| `ge shell [NAME]` | 打开已激活工具链的干净交互 shell（`--shell`、`--rc`、`--quiet`）。 |
+| `ge run [NAME] -- CMD` | 在环境中运行一条命令，设置 `CC`、`CXX`、`PATH` 和运行库路径。 |
+| `ge activate [NAME]` | 在当前 shell 激活，并默认开启新 shell 的全局自动激活（`--session` 仅当前 shell；`--shell`、`--print-code`）。 |
+| `ge deactivate` | 恢复环境并关闭全局自动激活（`--session` 保留全局激活；`--shell`、`--print-code`）。 |
+| `ge shell-init` | 打印/安装/卸载 shell hook（`--install`、`--uninstall`；`--shell`、`--profile`）。 |
+| `ge cc` / `ge c++` | 按运行时策略调用环境 C/C++ 编译器（`ge gcc`/`ge g++` 是别名）。 |
+| `ge doctor [NAME]` | 检查编译器、glibc 目标、libstdc++、RPATH 和 uv 工具（`--binary`、`--target-glibc`、`--runtime`、`--json`）。 |
+| `ge bundle BINARY` | 复制二进制和所需 GCC 运行库，生成可重定位目录（`--dest`、`--env`、`--force`）。 |
+| `ge toolchain [NAME]` | 生成 CMake toolchain 文件（`--output`、`--print` 输出到 stdout、`--runtime`）。 |
+| `ge config` | 显示生效的默认值、超时、bootstrap 钉住版本/覆盖项、channel 和路径（`--json`）。 |
+| `ge version` | 打印 gcc-env 版本（`--json`）。 |
+
+详情请用 `ge COMMAND --help`。有几点值得单独说明：
+
+- `ge shell` 默认启动的 bash/zsh/fish 不加载启动文件；`--rc` 加载它们，
+  `--shell` 指定可执行文件（`bash`、`zsh`、`fish`、`sh`、`pwsh`、`powershell`、
+  `cmd` 或路径），`--quiet` 不打印横幅。
+- `ge activate`/`ge deactivate` 在交互式终端中没有 hook 时拒绝打印代码；
+  `--print-code` 强制打印（`--shell` 选择方言）。`ge shell-init --profile PATH`
+  覆盖 `--install`/`--uninstall` 要编辑的 profile 文件。
+- `ge doctor --runtime` 和 `ge toolchain --runtime` 为探针/toolchain 文件覆盖
+  环境的策略；`ge toolchain --output PATH` 指定目标路径，而不是
+  `~/.ge/envs/NAME/ge-toolchain.cmake`。
+- `ge bundle --force` 只替换已有目标目录中的 `bin/` 和 `lib/`，其他文件原样
+  保留。当目标目录是（或包含）你的 home 目录、当前目录、文件系统根、gcc-env
+  根目录、某个环境目录或二进制所在目录时，会被拒绝。
+- `ge clean` 清理 `ge` 刻意保留的内容，至少需要选择一项：`--downloads` 删除
+  `~/.ge/cache/downloads/*`；`--uv` 运行 `uv cache clean`；`--pkgs` 运行
+  `micromamba clean --all --yes`（这也是 `ge remove` 提示它的原因）；
+  `--python` 删除 `~/.ge/python/` 下不再被任何 `envs/*/venv/pyvenv.cfg` 引用的
+  解释器；`--all` 全部执行；`--dry-run` 只列出将要删除的内容。
 
 ## 工作原理
 
 ```text
 ~/.ge/
-├── bin/                 # 私有 micromamba，有时也有 uv
-├── cache/               # 下载缓存和 uv 缓存
+├── bin/                 # 私有 micromamba 和 uv（仅在找不到时下载）
+├── cache/
+│   ├── downloads/       # uv 和 micromamba 的 bootstrap 压缩包
+│   └── uv/              # uv 缓存
+├── python/              # uv 管理的 Python 解释器
 ├── mamba/               # micromamba root prefix / 包缓存
 ├── envs/
 │   └── gcc13/
 │       ├── conda/       # conda-forge GCC、binutils、sysroot、patchelf
 │       ├── venv/        # uv 创建的 cmake/ninja 虚拟环境
 │       ├── bin/         # c/cc/gcc/c++/g++ 裸命令 shim
-│       └── env.json     # 解析后的精确版本和路径
+│       ├── ge-toolchain.cmake  # 由 `ge toolchain` 写入
+│       └── env.json     # 解析后的精确版本、路径，以及可复现的 conda 显式锁
 ├── state/               # 每个 shell 的激活快照，供 ge deactivate 使用
+├── active               # 全局自动激活的环境名
 ├── current              # 当前环境名
+├── .lock                # 修改 ~/.ge 的命令持有的互斥锁
 └── config.toml          # 可选默认配置
 ```
 
 `ge create` 依次完成：
 
-1. 下载 micromamba（仅一次），对 conda-forge 求解并安装工具链包，例如 Linux：
+1. 查找 micromamba（`GE_MICROMAMBA`、`~/.ge/bin`、`PATH`，或下载一次钉住
+   版本），对 conda-forge 求解并安装工具链包，例如 Linux：
 
-   ```text
-   gcc_linux-64=13.3.0  gxx_linux-64=13.3.0
-   sysroot_linux-64=2.17  patchelf
-   ```
+    ```text
+    gcc_linux-64=13.3.0  gxx_linux-64=13.3.0
+    sysroot_linux-64=2.17  patchelf
+    ```
+
+   求解结果记录在 `env.json` 中（`conda.packages`，以及可复现的
+   `micromamba list --explicit` 锁 `conda.explicit`）。
 
 2. 在 conda 前缀中发现真正的编译器（包括 conda-forge 带 target 前缀的名字）。
 
@@ -214,6 +283,33 @@ ge deactivate --session
 
 在某个 shell 中设置 `GE_NO_AUTO_ACTIVATE=1` 可跳过该 shell 的全局自动激活。
 
+`(NAME)` 前缀只是简单地前置到 `PS1`，因此自己重建提示符的框架（starship、
+powerlevel10k 等）看不到它。为此 `ge activate` 会导出 `GE_PROMPT_MODIFIER`
+——值为 `"(gcc13) "`（带尾随空格），`ge deactivate` 会将其取消：
+
+```toml
+# starship.toml
+[env_var.GE_PROMPT_MODIFIER]
+format = "[$env_value]($style)"
+style = "bold green"
+```
+
+```console
+# bash：在显示提示符时读取它的自定义 PS1
+PS1='${GE_PROMPT_MODIFIER}\u@\h:\w\$ '
+```
+
+没有 shell hook（`eval` 回退方式）时，没有任何东西会重新注入会话 id，因此
+`ge activate` 会导出 `GE_SESSION`（一个 uuid）；它在 `~/.ge/state/` 下的快照
+靠 7 天过期回收。
+
+### 为什么同时需要 micromamba *和* uv？
+
+它们解决不同的问题。conda-forge 提供原生 GCC 工具链、binutils、sysroot 和
+运行库；uv 提供隔离的 Python 工具和 Python 解释器。只用 uv 无法安装原生
+conda 包；只用 conda 则要为每个编译器复制一份 Python 环境，还没有 uv 的
+速度和锁文件生态。`ge` 把两者组合起来。
+
 ## `libstdc++.so.6` 问题
 
 用 GCC 13/14/15 编译的程序可能要求 `GLIBCXX_3.4.32` 或更新的符号，而目标机器
@@ -229,7 +325,7 @@ ge deactivate --session
 
 | 策略 | 行为 | 适用场景 |
 | --- | --- | --- |
-| `static`（默认） | 链接时附加 `-static-libstdc++ -static-libgcc`，产物不再依赖 libstdc++；Windows 还会加 `-static`。 | 独立可执行程序、最大兼容性。 |
+| `static`（默认） | 链接时附加 `-static-libstdc++ -static-libgcc`（Windows 还加 `-static`；macOS 只加 `-static-libgcc`，因为 conda-forge 的 GCC 使用系统 libc++）。共享库目标（`-shared`）不注入静态运行时：GCC 对它们默认使用 `-shared-libgcc`，以便异常能跨库边界展开；显式 `--runtime static` 遇到 `-shared` 会打印警告。 | 独立可执行程序、最大兼容性。 |
 | `shared` | 正常动态链接；conda GCC 自带指向环境 `lib` 的 RPATH，在本机可运行。 | 调试、插件、大量共享库项目。 |
 | `bundle` | 动态链接并加入相对 RPATH（Linux `$ORIGIN/../lib`，macOS `@loader_path/../lib`），再用 `ge bundle` 复制精确运行库。 | 必须动态链接但需要分发的应用。 |
 
@@ -273,6 +369,12 @@ ge doctor gcc13 --binary ./app --target-glibc 2.17 --json
 - Windows MinGW 运行库 DLL 依赖；
 - 缺失的 Python/uv 工具。
 
+`GLIBC_*`/`GLIBCXX_*`/`CXXABI_*` 需求通过 `readelf` 从二进制的 version-needs
+节读取。当 `readelf` 不可用（或缺少该节）时，会从原始字节启发式提取，结果
+可能*高于*真实需求，因此 `ge doctor` 会把这些行报告为 `warn` 而非 `ok`，
+`--json` 输出中的 `version_source`（`readelf`、`raw-scan` 或 `none`）会标明
+来源。
+
 ### 生成可分发目录
 
 ```console
@@ -285,9 +387,18 @@ find ./dist
 # dist/lib/libgcc_s.so.1
 ```
 
+`ge bundle` 把二进制复制到 `bin/`，然后把依赖的**传递闭包**——ELF 的
+`DT_NEEDED`、Mach-O 的 `LC_LOAD_DYLIB`、PE 的导入表——复制到 `lib/`（Windows
+上放在 `.exe` 旁边），并对每个复制的库再次检查，确保没有遗漏。系统库（glibc、
+`libc++`、Windows 系统/UCRT DLL）是边界。每个复制进来的库都会改写 RPATH/
+install name 以指向同目录的兄弟库：Linux 为 `$ORIGIN`，macOS 为
+`@rpath/<name>` 加 `@loader_path`。环境中找不到的非系统依赖会以 `warn` 报告，
+需要由目标系统提供。
+
 Linux 上 `ge bundle` 使用环境内置的 `patchelf`，把绝对开发 RPATH 改成
 `$ORIGIN/../lib`；macOS 使用 `install_name_tool` 并在可用时进行 ad-hoc 签名；
-Windows 会把所需 MinGW DLL 复制到 `.exe` 旁边。
+Windows 会把所需 MinGW DLL 复制到 `.exe` 旁边。`--force` 只替换已有目标目录中
+的 `bin/` 和 `lib/`（见[常用命令](#常用命令)）。
 
 ## CMake
 
@@ -300,11 +411,14 @@ ge run gcc13 -- cmake -S . -B build \
 ge run gcc13 -- cmake --build build
 ```
 
-环境内的 venv 已提供 `cmake` 和 `ninja`，无需系统安装。
+环境内的 venv 已提供 `cmake` 和 `ninja`，无需系统安装。静态链接标志写入
+`CMAKE_EXE_LINKER_FLAGS_INIT` 和 `CMAKE_MODULE_LINKER_FLAGS_INIT`；
+`CMAKE_SHARED_LINKER_FLAGS_INIT` 保持为空，原因同上：`-shared` 目标不注入
+静态运行时。
 
 ## 配置
 
-可选 `~/.ge/config.toml`：
+可选 `~/.ge/config.toml`（所有超时单位均为秒）：
 
 ```toml
 [defaults]
@@ -314,10 +428,13 @@ python = "3.12"
 runtime = "static"   # static | shared | bundle
 tools = ["cmake", "ninja"]
 channels = ["conda-forge"]
-download_timeout = 60
+mamba_root = "~/.ge/mamba"  # 默认：<GE_ROOT>/mamba
+download_timeout = 60   # bootstrap 下载（GE_DOWNLOAD_TIMEOUT）
+solve_timeout = 3600    # conda 求解；期间 `ge create` 一直持有锁（GE_SOLVE_TIMEOUT）
+venv_timeout = 900      # 每一步 uv venv / uv pip install（GE_VENV_TIMEOUT）
 ```
 
-常用环境变量：
+常用环境变量（优先于 `config.toml`）：
 
 | 变量 | 含义 |
 | --- | --- |
@@ -325,13 +442,32 @@ download_timeout = 60
 | `GE_GCC` / `GE_SYSROOT` / `GE_PYTHON` / `GE_RUNTIME` | 覆盖默认值。 |
 | `GE_CONDA_CHANNELS` | 逗号分隔的 channel URL，便于使用镜像。 |
 | `GE_MAMBA_ROOT` | micromamba root/cache 目录。 |
-| `GE_UV` / `GE_MICROMAMBA` | 指定外部二进制。 |
-| `GE_UV_URL` / `GE_MICROMAMBA_URL` | 覆盖 bootstrap 下载地址。 |
-| `GE_DOWNLOAD_TIMEOUT` | 下载超时秒数。 |
+| `GE_DOWNLOAD_TIMEOUT` | bootstrap 下载超时秒数（默认 60）。 |
+| `GE_SOLVE_TIMEOUT` | conda 求解超时秒数（默认 3600）。 |
+| `GE_VENV_TIMEOUT` | 每一步 uv venv / `uv pip install` 的超时秒数（默认 900）。 |
+| `GE_UV` / `GE_MICROMAMBA` | 指定外部二进制；跳过 `~/.ge/bin`/`PATH` 查找。 |
+| `GE_UV_URL` / `GE_MICROMAMBA_URL` | 覆盖 bootstrap 下载地址；需要同时提供对应的 `*_SHA256`。 |
+| `GE_UV_VERSION` / `GE_MICROMAMBA_VERSION` | 覆盖钉住的 bootstrap 版本；需要同时提供对应的 `*_SHA256`。 |
+| `GE_UV_SHA256` / `GE_MICROMAMBA_SHA256` | bootstrap 压缩包的预期 SHA-256（64 位十六进制；可带 `sha256:` 前缀）。 |
+| `GE_ALLOW_INSECURE_BOOTSTRAP_URL` | 设为 `1` 允许非 `https://` 的 bootstrap URL（仅限隔离网络）。 |
+| `GE_NO_AUTO_ACTIVATE` | 在某个 shell 中设为 `1`，跳过该 shell 的全局自动激活。 |
+| `GE_PROMPT_MODIFIER` | `ge activate` 导出的 `"(name) "`，供提示符框架使用（见[全局激活与提示符](#全局激活与提示符)）；`ge deactivate` 会取消。 |
 | `NO_COLOR` / `GE_NO_COLOR` | 禁用 ANSI 颜色。 |
 
-`ge` 显式传入 channel 并使用 `--no-rc`，用户 `.condarc` 不会悄悄改变求解。
-使用镜像时：
+`GE_ENV`、`GE_GCC_VERSION`、`GE_ACTIVE`、`GE_SHELL` 和 `GE_SESSION` 由 `ge`
+和 shell hook 自动设置，无需手动配置：`GE_ENV`/`GE_GCC_VERSION` 标识当前激活
+的环境和编译器；`GE_ACTIVE=1` 标记已激活的 shell（POSIX shell 中是不导出的
+shell 变量）；`GE_SHELL` 标识 shell 方言——hook 在每次调用时注入，也可手动
+设置以覆盖 `ge activate`/`ge deactivate`/`ge shell-init` 的检测；`GE_SESSION`
+标识该 shell 在 `~/.ge/state/` 下的快照——hook 模式下是 shell 的 pid，仅在
+调用时注入且从不导出；`eval` 回退模式下是导出的 uuid。
+
+### 使用 conda 镜像
+
+`ge` 显式传入 channel 并使用 `--no-rc`，还会从求解器的环境中剥离所有
+`CONDA_*`/`MAMBA_*` 变量（`CONDA_SUBDIR`、`CONDA_SOLVER`、`CONDA_OVERRIDE_*`
+等），因此用户 `.condarc` 和已激活的 conda shell 都不会悄悄改变求解。
+使用镜像时显式指定：
 
 ```console
 GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge create gcc13
@@ -351,8 +487,12 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 - conda-forge 的原生 GCC 从 **15.2** 开始，因此默认 GCC 15；更老的版本在
   macOS 上没有 conda-forge 包。
 - 支持 `arm64` 和 `x86_64`。
-- 默认静态运行时；动态链接应用建议用 `ge bundle`。`install_name_tool` 和
-  `codesign` 需要 Xcode Command Line Tools。
+- 默认使用 `static` 运行时策略。conda-forge 的 GCC 链接系统 **libc++**
+  （macOS 上没有 conda 的 `libstdc++`），因此 `static` 在这里只加
+  `-static-libgcc`。`ge doctor` 不会对 `libc++.1.dylib` 报警；只有残留
+  `libstdc++.6.dylib`（非默认运行时）或 `libgcc_s` dylib 时才会警告。
+- `ge bundle` 适用于动态链接的应用；`install_name_tool` 和 `codesign` 需要
+  Xcode Command Line Tools。
 
 ### Windows
 
@@ -360,6 +500,7 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 - 仅支持 `x86_64`；Windows on ARM 请使用 WSL。
 - 默认静态运行时生成的 `.exe` 只依赖 Windows UCRT，便于分发。
 - `ge shell` 会启动 PowerShell（不可用时用 `cmd`）并注入环境。
+  `ge activate --shell powershell` 打印可供 `Invoke-Expression` 使用的代码。
 
 ## CI/CD
 
@@ -371,11 +512,11 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
   校验和的 **GitHub Release**；配置 `PYPI_PUBLISH` 仓库变量和
   `PYPI_API_TOKEN` secret 后可发布到 PyPI。
 
-发布：
+发布（版本号唯一来源是 `src/gcc_env/__init__.py`，由 hatchling 从那里读取）：
 
 ```console
-git tag v0.1.0
-git push origin v0.1.0
+git tag v<version>
+git push origin v<version>
 ```
 
 ## 开发
@@ -389,8 +530,34 @@ uv run ruff check src tests
 uv run pytest -m integration   # 需要网络，下载数百 MB
 ```
 
-集成测试会在 `~/.ge` 下创建 `ge-it-*` 环境并在结束后删除；可用
-`GE_INTEGRATION_ROOT` 指定其他根目录。
+集成测试会在 `~/.ge` 下创建 `ge-it-*` 环境并在结束后删除。`GE_INTEGRATION_ROOT`
+只供集成测试使用：为它们指定其他根目录（回退到 `GE_ROOT`），`ge` 本身不会
+读取它。
+
+项目结构：
+
+```text
+src/gcc_env/
+├── __init__.py      # 包元数据；版本号的唯一来源
+├── __main__.py      # `python -m gcc_env`
+├── cli.py           # argparse CLI，以及 cc/c++/run 的手工解析器
+├── config.py        # ~/.ge 布局、config.toml、默认值与超时
+├── platforms.py     # 平台/架构检测；conda 与 uv 的目标名
+├── errors.py        # 带用户可见退出码的异常类型
+├── util.py          # 终端输出、安全解压、下载、文件锁
+├── bootstrap.py     # 钉住版本的 micromamba/uv 查找、下载与 SHA-256 校验
+├── conda.py         # micromamba 封装：隔离、--no-rc 的 conda 求解
+├── uvtools.py       # 隔离缓存的 uv venv + pip 集成
+├── compiler.py      # conda 规格、编译器发现、运行时链接标志
+├── envs.py          # env.json 元数据；事务化的 create/remove/use
+├── activation.py    # 工具链环境变量与 shell 代码片段
+├── shellinit.py     # shell hook 渲染与 profile 安装/卸载
+├── state.py         # 每个 shell 的激活快照及其清理
+├── runtime.py       # ELF/PE/Mach-O 检查，ge doctor
+├── bundle.py        # 可重定位打包：依赖闭包、RPATH 改写
+├── cmake.py         # CMake toolchain 生成
+└── clean.py         # ge clean：回收缓存与孤立解释器
+```
 
 ## 限制
 

@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration
+# Integration tests download real toolchains; the module-level timeout below
+# overrides the 120 s default from pyproject.toml for every test in this file.
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(1800)]
 
 
 def ge_root() -> Path:
