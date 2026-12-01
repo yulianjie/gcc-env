@@ -19,7 +19,7 @@ def test_activation_script_has_session(config: Config) -> None:
     env.ensure_shims()
     script = activation_script(env, shell="bash", session="abc123")
     assert "export GE_SESSION=abc123" in script
-    assert "export GE_ACTIVE=1" in script
+    assert "GE_ACTIVE=1" in script.splitlines()
     assert str(env.shim_dir) in script
     assert 'PS1="(gcc14) ' in script
 

@@ -19,7 +19,14 @@ GE_CLI={binary}
 ge() {{
     if [ "$#" -gt 0 ] && {{ [ "$1" = "activate" ] || [ "$1" = "deactivate" ]; }}; then
         local __ge_code
-        __ge_code="$(GE_SHELL={shell} command "$GE_CLI" "$@")" || return $?
+        # GE_SESSION is this shell's pid ($$). It is injected for this call only
+        # and never exported, so subshells, tmux panes and IDE terminals keep
+        # their own deactivate snapshot. GE_ACTIVE is a non-exported shell
+        # variable and is forwarded explicitly; $$ is the top-level shell pid
+        # even inside $().
+        __ge_code="$(
+            GE_SHELL={shell} GE_SESSION="$$" GE_ACTIVE="${{GE_ACTIVE:-}}" command "$GE_CLI" "$@"
+        )" || return $?
         if [ -n "$__ge_code" ]; then
             eval "$__ge_code"
         fi
@@ -37,7 +44,12 @@ _FUNCTION_FISH = """\
 set -g __GE_CLI {binary}
 function ge
     if test (count $argv) -gt 0; and contains -- $argv[1] activate deactivate
+        # `set -l` confines these to the function: GE_SESSION is this shell's
+        # pid ($fish_pid) and is gone when the call returns, so subshells keep
+        # their own deactivate snapshot. GE_ACTIVE is a non-exported global.
         set -lx GE_SHELL fish
+        set -lx GE_SESSION $fish_pid
+        set -lx GE_ACTIVE $GE_ACTIVE
         set -l __ge_code (command $__GE_CLI $argv)
         set -l __ge_status $status
         set -e GE_SHELL
@@ -66,15 +78,31 @@ function global:ge {{
         return
     }}
     if ($args.Count -gt 0 -and ($args[0] -eq 'activate' -or $args[0] -eq 'deactivate')) {{
+        # GE_SESSION is this shell's pid ($PID), set for the ge call only and
+        # restored in finally, so child shells keep their own deactivate
+        # snapshot. GE_ACTIVE lives in the non-exported $global:__ge_active.
+        $geSaved = @{{}}
+        foreach ($name in 'GE_SHELL', 'GE_SESSION', 'GE_ACTIVE') {{
+            $geSaved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        }}
         $env:GE_SHELL = 'powershell'
-        $code = & $geExe @args
-        if ($LASTEXITCODE -ne 0) {{ return }}
-        if ($code) {{ Invoke-Expression ($code -join [Environment]::NewLine) }}
+        $env:GE_SESSION = "$PID"
+        $env:GE_ACTIVE = if ($global:__ge_active) {{ '1' }}
+        try {{
+            $code = & $geExe @args
+            if ($LASTEXITCODE -ne 0) {{ return }}
+            if ($code) {{ Invoke-Expression ($code -join [Environment]::NewLine) }}
+        }}
+        finally {{
+            foreach ($name in 'GE_SHELL', 'GE_SESSION', 'GE_ACTIVE') {{
+                [Environment]::SetEnvironmentVariable($name, $geSaved[$name], 'Process')
+            }}
+        }}
     }} else {{
         & $geExe @args
     }}
 }}
-if (-not $env:GE_ACTIVE -and -not $env:GE_NO_AUTO_ACTIVATE) {{
+if (-not $global:__ge_active -and -not $env:GE_NO_AUTO_ACTIVATE) {{
     ge activate --auto 2>$null
 }}
 """
@@ -92,6 +120,16 @@ def normalize_shell(shell: str) -> str:
 
 
 def render(shell: str, executable: str | None = None) -> str:
+    """Return the profile hook that lets ``ge activate`` modify this shell.
+
+    The wrapper function runs ``ge activate``/``ge deactivate`` with
+    ``GE_SHELL=<name>`` and ``GE_SESSION=<pid of this shell>`` in the child
+    environment (``$$``, ``$fish_pid`` or ``$PID``) and forwards the
+    non-exported ``GE_ACTIVE`` marker.  Both are temporary: nothing is left in
+    the shell's environment afterwards, so child shells (``bash``, tmux panes,
+    IDE terminals, ``nohup``) never inherit - and never pop - this shell's
+    activation snapshot.
+    """
     shell = normalize_shell(shell)
     binary = executable or find_ge_executable() or "ge"
     if shell in {"bash", "zsh"}:

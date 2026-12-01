@@ -5,10 +5,23 @@ from __future__ import annotations
 import os
 import shlex
 from pathlib import Path
+from typing import NoReturn
 
 from .envs import Environment
+from .errors import UsageError
 from .state import MANAGED_VARS
 from .util import hex_quote_ps, shell_basename
+
+# Exported so prompt frameworks that recompute PS1 themselves (starship,
+# oh-my-zsh, powerlevel10k) can show the active environment via
+# "$GE_PROMPT_MODIFIER" instead of relying on the PS1 prefix we prepend.
+PROMPT_MODIFIER_VAR = "GE_PROMPT_MODIFIER"
+
+# Markers of the *current* activation.  They are never restored from a
+# snapshot: the shell hook forwards them into the ``ge`` process (possibly
+# empty), so a snapshot may carry them, but deactivation must always clear
+# them rather than export a stale value back into the shell.
+_NEVER_RESTORE = frozenset({"GE_SESSION", "GE_ACTIVE"})
 
 # Variables that describe the toolchain, in a stable display order.
 _EXPORT_ORDER = [
@@ -200,17 +213,49 @@ def _fish_quote(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+def _unsupported_shell(shell: str) -> NoReturn:
+    raise UsageError(
+        f"unsupported shell: {shell}",
+        hint="Supported shells: bash, zsh, fish, powershell, cmd. "
+        "See 'ge shell-init --help' and 'ge activate --help'.",
+    )
+
+
 def activation_script(
     env: Environment,
     *,
     shell: str,
     base: dict[str, str] | None = None,
     session: str | None = None,
+    export_session: bool | None = None,
 ) -> str:
+    """Render the shell code that activates *env* in the current shell.
+
+    ``session`` names the snapshot written by ``save_snapshot`` so that a later
+    ``ge deactivate`` can find it.  How it reaches that later ``ge`` process
+    depends on the integration mode:
+
+    * **Hook mode** (the ``ge()`` wrapper is installed, so this process sees
+      ``GE_SHELL``): the wrapper injects ``GE_SESSION=<shell pid>`` into every
+      ``ge`` call, so the script must not export it.  An exported value would
+      leak into subshells, tmux panes, IDE terminals and ``nohup``, which would
+      then share - and pop - the parent shell's snapshot.  For the same reason
+      ``GE_ACTIVE`` becomes a plain, non-exported shell variable that the
+      wrapper forwards explicitly.
+    * **Eval mode** (``eval "$(ge activate ...)"``): nothing re-injects the
+      session, so it is exported; leaking into child shells is the known
+      limitation of this fallback.
+
+    ``export_session`` forces either behaviour; by default the mode is derived
+    from the presence of ``GE_SHELL``.
+    """
     values = toolchain_env(env, base=base)
     shell = shell_basename(shell)
     if shell in {"sh", "dash", "ksh"}:
         shell = "bash"
+    if export_session is None:
+        export_session = "GE_SHELL" not in os.environ
+    prompt_modifier = f"({env.name}) "
 
     if shell in {"bash", "zsh"}:
         lines = [f"# gcc-env: {env.name} (GCC {env.gcc_version})"]
@@ -219,9 +264,12 @@ def activation_script(
                 lines.append(f"export {key}={_posix_quote(values[key])}")
             elif key in {"VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"}:
                 lines.append(f"unset {key}")
-        if session:
+        lines.append(f"export {PROMPT_MODIFIER_VAR}={_posix_quote(prompt_modifier)}")
+        if session and export_session:
             lines.append(f"export GE_SESSION={_posix_quote(session)}")
-        lines.append("export GE_ACTIVE=1")
+        # No `export`: the hook forwards GE_ACTIVE itself, and a child shell
+        # (bash, tmux pane, IDE terminal) must not inherit our activation.
+        lines.append("GE_ACTIVE=1")
         lines.extend(
             [
                 'if [ -z "${GE_ORIG_PS1+x}" ]; then',
@@ -246,9 +294,10 @@ def activation_script(
                 lines.append(f"set -gx PATH {joined}")
             else:
                 lines.append(f"set -gx {key} {_fish_quote(values[key])}")
-        if session:
+        lines.append(f"set -gx {PROMPT_MODIFIER_VAR} {_fish_quote(prompt_modifier)}")
+        if session and export_session:
             lines.append(f"set -gx GE_SESSION {_fish_quote(session)}")
-        lines.append("set -gx GE_ACTIVE 1")
+        lines.append("set -g GE_ACTIVE 1")
         lines.extend(
             [
                 "if not functions -q __ge_original_prompt",
@@ -269,9 +318,11 @@ def activation_script(
                 lines.append(f"$env:{key} = {hex_quote_ps(values[key])}")
             elif key in {"VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"}:
                 lines.append(f"Remove-Item Env:{key} -ErrorAction SilentlyContinue")
-        if session:
+        lines.append(f"$env:{PROMPT_MODIFIER_VAR} = {hex_quote_ps(prompt_modifier)}")
+        if session and export_session:
             lines.append(f"$env:GE_SESSION = {hex_quote_ps(session)}")
-        lines.append("$env:GE_ACTIVE = '1'")
+        # Not an env variable: the hook forwards it from this global instead.
+        lines.append("$global:__ge_active = 1")
         lines.extend(
             [
                 "if (-not $global:__ge_original_prompt) {",
@@ -292,12 +343,13 @@ def activation_script(
                 lines.append(f'set "{key}={values[key]}"')
             elif key in {"VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"}:
                 lines.append(f'set "{key}="')
-        if session:
+        lines.append(f'set "{PROMPT_MODIFIER_VAR}={prompt_modifier}"')
+        if session and export_session:
             lines.append(f'set "GE_SESSION={session}"')
         lines.append('set "GE_ACTIVE=1"')
         return "\r\n".join(lines) + "\r\n"
 
-    raise ValueError(f"unsupported shell: {shell}")
+    _unsupported_shell(shell)
 
 
 def deactivation_script(snapshot: dict[str, str], *, shell: str) -> str:
@@ -312,7 +364,7 @@ def deactivation_script(snapshot: dict[str, str], *, shell: str) -> str:
     if shell in {"bash", "zsh"}:
         lines = ["# gcc-env: deactivated"]
         for key in MANAGED_VARS:
-            if key in values:
+            if key in values and key not in _NEVER_RESTORE:
                 lines.append(f"export {key}={_posix_quote(values[key])}")
             else:
                 lines.append(f"unset {key}")
@@ -330,7 +382,7 @@ def deactivation_script(snapshot: dict[str, str], *, shell: str) -> str:
     if shell == "fish":
         lines = ["# gcc-env: deactivated"]
         for key in MANAGED_VARS:
-            if key not in values:
+            if key not in values or key in _NEVER_RESTORE:
                 lines.append(f"set -e {key}")
             elif key == "PATH":
                 parts = values[key].split(os.pathsep)
@@ -349,9 +401,14 @@ def deactivation_script(snapshot: dict[str, str], *, shell: str) -> str:
         return "\n".join(lines) + "\n"
 
     if shell in {"powershell", "pwsh"}:
-        lines = ["# gcc-env: deactivated"]
+        # `Remove-Variable` needs -Scope Global: the hook evals this script
+        # inside the ge() function, whose local scope is not the global one.
+        lines = [
+            "# gcc-env: deactivated",
+            "Remove-Variable __ge_active -Scope Global -ErrorAction SilentlyContinue",
+        ]
         for key in MANAGED_VARS:
-            if key in values:
+            if key in values and key not in _NEVER_RESTORE:
                 lines.append(f"$env:{key} = {hex_quote_ps(values[key])}")
             else:
                 lines.append(f"Remove-Item Env:{key} -ErrorAction SilentlyContinue")
@@ -369,13 +426,13 @@ def deactivation_script(snapshot: dict[str, str], *, shell: str) -> str:
     if shell in {"cmd", "cmd.exe"}:
         lines = ["@rem gcc-env: deactivated"]
         for key in MANAGED_VARS:
-            if key in values:
+            if key in values and key not in _NEVER_RESTORE:
                 lines.append(f'set "{key}={values[key]}"')
             else:
                 lines.append(f'set "{key}="')
         return "\r\n".join(lines) + "\r\n"
 
-    raise ValueError(f"unsupported shell: {shell}")
+    _unsupported_shell(shell)
 
 
 def shell_environment(env: Environment) -> dict[str, str]:
