@@ -41,7 +41,7 @@ def make_environment(config: Config, name: str = "gcc14") -> Environment:
     root = config.env_dir(name)
     conda = root / "conda"
     bin_dir = conda / ("Library/bin" if config.platform.is_windows else "bin")
-    bin_dir.mkdir(parents=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
     exe = config.platform.exe
     cc = bin_dir / f"x86_64-conda-linux-gnu-gcc{exe}"
     cxx = bin_dir / f"x86_64-conda-linux-gnu-g++{exe}"

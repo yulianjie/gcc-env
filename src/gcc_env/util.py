@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import urllib.request
 import zipfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import TextIO
 
 from .errors import CommandError, DownloadError, EnvError
 
@@ -68,8 +70,20 @@ def colored(text: str, *styles: str) -> str:
     return f"\x1b[{codes}m{text}\x1b[0m"
 
 
-def _emit(text: str, *, stream=sys.stderr) -> None:
-    print(text, file=stream, flush=True)
+def _isatty(stream: object) -> bool:
+    """Return True if *stream* is an interactive terminal (False if unknown)."""
+    isatty = getattr(stream, "isatty", None)
+    if isatty is None:
+        return False
+    try:
+        return bool(isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _emit(text: str, *, stream: TextIO | None = None) -> None:
+    # The stream is resolved at call time so capsys/redirections are honoured.
+    print(text, file=sys.stderr if stream is None else stream, flush=True)
 
 
 def info(message: str) -> None:
@@ -103,13 +117,23 @@ def header(message: str) -> None:
 
 
 def print_table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> None:
-    """Print a simple aligned table to stdout."""
+    """Print a simple aligned table to stdout.
+
+    The bold header is only coloured when *stdout* is a terminal.  The global
+    colour setting follows stderr, but this table is data that users pipe into
+    ``grep``/``awk``, so it must stay free of escape codes.
+    """
     text_rows = [[str(cell) for cell in row] for row in rows]
     widths = [len(h) for h in headers]
     for row in text_rows:
         for i, cell in enumerate(row):
             widths[i] = max(widths[i], len(cell))
-    line = "  ".join(colored(h.ljust(widths[i]), "bold") for i, h in enumerate(headers))
+    color = _COLOR and _isatty(sys.stdout)
+
+    def _head(text: str) -> str:
+        return colored(text, "bold") if color else text
+
+    line = "  ".join(_head(h.ljust(widths[i])) for i, h in enumerate(headers))
     print(line)
     print("  ".join("-" * widths[i] for i in range(len(headers))))
     for row in text_rows:
@@ -193,15 +217,6 @@ def resolve_command(
     return args
 
 
-def read_text(path: Path, *, default: str | None = None) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        if default is not None:
-            return default
-        raise
-
-
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -228,57 +243,177 @@ def write_json(path: Path, value: dict) -> None:
     write_text(path, json.dumps(value, indent=2, sort_keys=False) + "\n")
 
 
+def _chmod_writable(target: str | os.PathLike[str]) -> None:
+    """Grant the owner write permission on *target*, keeping its other bits."""
+    try:
+        mode = (os.stat(target).st_mode & 0o777) | stat.S_IWRITE
+    except OSError:
+        mode = stat.S_IWRITE | stat.S_IREAD
+    os.chmod(target, mode)
+
+
 def rmtree(path: Path) -> None:
     """Remove a directory tree, including read-only files on Windows."""
     if not path.exists() and not path.is_symlink():
         return
+    if path.is_symlink():
+        path.unlink()
+        return
 
-    def _onerror(func, target, exc_info):  # type: ignore[no-untyped-def]
+    def _retry_writable(func, target) -> None:  # type: ignore[no-untyped-def]
+        # Read-only files make ``os.unlink``/``os.rmdir`` fail on Windows; make
+        # the target writable and try the very same operation once more.
         try:
-            os.chmod(target, stat.S_IWRITE)
+            _chmod_writable(target)
             func(target)
         except OSError:
             raise
 
-    if path.is_symlink():
-        path.unlink()
-        return
-    shutil.rmtree(path, onerror=_onerror)
+    def _onerror(func, target, exc_info) -> None:  # type: ignore[no-untyped-def]
+        # ``onerror`` is the only option on Python 3.11 (``exc_info`` is a tuple).
+        _retry_writable(func, target)
+
+    def _onexc(func, target, exc) -> None:  # type: ignore[no-untyped-def]
+        # ``onerror`` is deprecated in 3.12 and removed in 3.14; ``onexc`` is
+        # the replacement and receives the exception instance instead.
+        _retry_writable(func, target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_onexc)
+    else:
+        shutil.rmtree(path, onerror=_onerror)
 
 
-def ensure_dir(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+# Errors that mean "this is not a usable archive" rather than an environmental
+# problem such as a full disk (plain OSError while *extracting* stays untouched).
+_OPEN_ERRORS = (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError)
+_EXTRACT_ERRORS = (tarfile.TarError, zipfile.BadZipFile, EOFError, RuntimeError)
 
 
-def atomic_write(path: Path, text: str) -> None:
-    write_text(path, text)
+def _corrupt_archive_error(archive: Path, exc: BaseException) -> DownloadError:
+    return DownloadError(
+        f"archive is corrupt: {archive} ({exc})",
+        hint=f"Delete {archive} and run 'ge setup' again to download it afresh.",
+    )
+
+
+def safe_open_tar(archive: Path) -> tarfile.TarFile:
+    """Open *archive* (plain/gzip/bzip2/xz tar) or raise :class:`DownloadError`."""
+    try:
+        return tarfile.open(archive, "r:*")
+    except _OPEN_ERRORS as exc:
+        raise _corrupt_archive_error(archive, exc) from exc
+
+
+def safe_open_zip(archive: Path) -> zipfile.ZipFile:
+    """Open *archive* as a zip file or raise :class:`DownloadError`."""
+    try:
+        return zipfile.ZipFile(archive)
+    except _OPEN_ERRORS as exc:
+        raise _corrupt_archive_error(archive, exc) from exc
+
+
+def safe_open_archive(archive: Path) -> tarfile.TarFile | zipfile.ZipFile:
+    """Open *archive* as tar or zip (``.zip`` suffix selects zip), never raising.
+
+    ``tarfile.ReadError``, ``zipfile.BadZipFile`` and I/O errors become a
+    ``DownloadError`` with a hint telling the user which cached file to delete.
+    The returned object is a context manager, so use it in a ``with`` block.
+    """
+    if archive.suffix.lower() == ".zip":
+        return safe_open_zip(archive)
+    return safe_open_tar(archive)
+
+
+def _check_member_path(root: Path, destination: Path, name: str, archive: Path) -> Path:
+    """Resolve archive member *name* under *destination*, refusing escapes.
+
+    ``resolve()`` follows symlinks that already exist, so a member such as
+    ``link/evil`` placed after a symlink ``link`` is caught as well.
+    """
+    try:
+        target = (destination / name).resolve()
+    except (OSError, ValueError) as exc:
+        raise DownloadError(f"unsafe path in archive {archive.name}: {name}") from exc
+    if not target.is_relative_to(root):
+        raise DownloadError(
+            f"unsafe path in archive {archive.name}: {name}",
+            hint="Refusing to extract an archive member outside the destination.",
+        )
+    return target
+
+
+def _unsupported_member_error(archive: Path, name: str) -> DownloadError:
+    return DownloadError(
+        f"unsupported member in archive {archive.name}: {name}",
+        hint="Only regular files and directories are extracted; links and special "
+        "files are refused.",
+    )
+
+
+def _extract_members_manually(
+    tar: tarfile.TarFile,
+    members: Sequence[tarfile.TarInfo],
+    destination: Path,
+    root: Path,
+    archive: Path,
+) -> None:
+    """Fallback for Pythons without ``tarfile.data_filter``: copy files by hand."""
+    for member in members:
+        target = _check_member_path(root, destination, member.name, archive)
+        if member.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Re-validate right before writing: a symlink planted at the member's
+        # path (earlier member, concurrent process) must not redirect the write.
+        target = _check_member_path(root, destination, member.name, archive)
+        source = tar.extractfile(member)
+        if source is None:
+            raise _corrupt_archive_error(archive, f"could not read {member.name}")
+        with source, target.open("wb") as out:
+            shutil.copyfileobj(source, out)
+        if os.name != "nt":
+            os.chmod(target, member.mode & 0o777)
 
 
 def safe_extract_tar(archive: Path, destination: Path) -> None:
+    """Extract *archive* under *destination*, refusing anything that could escape.
+
+    Every member is validated *before* anything is written: names must resolve
+    inside *destination*, and only regular files and directories are accepted
+    (symlinks, hard links, devices and FIFOs raise :class:`DownloadError`).
+    Extraction then goes through Python's ``data`` filter when available, or a
+    hand-written loop on older interpreters.
+    """
     destination.mkdir(parents=True, exist_ok=True)
     root = destination.resolve()
-    with tarfile.open(archive, "r:*") as tar:
-        for member in tar.getmembers():
-            target = (destination / member.name).resolve()
-            if root != target and root not in target.parents:
-                raise DownloadError(f"unsafe path in archive {archive.name}: {member.name}")
-            if member.issym() or member.islnk():
-                # Symlinks are not needed for the bootstrap archives and can
-                # escape the extraction root; reject them.
-                continue
-        tar.extractall(destination)
+    with safe_open_tar(archive) as tar:
+        members = tar.getmembers()
+        for member in members:
+            if not (member.isfile() or member.isdir()):
+                raise _unsupported_member_error(archive, member.name)
+            _check_member_path(root, destination, member.name, archive)
+        if getattr(tarfile, "data_filter", None) is not None:
+            try:
+                tar.extractall(destination, members=members, filter="data")
+            except tarfile.TarError as exc:
+                raise DownloadError(f"unsafe member in archive {archive.name}: {exc}") from exc
+        else:
+            _extract_members_manually(tar, members, destination, root, archive)
 
 
 def safe_extract_zip(archive: Path, destination: Path) -> None:
+    """Extract a zip *archive* under *destination*, refusing paths that escape."""
     destination.mkdir(parents=True, exist_ok=True)
     root = destination.resolve()
-    with zipfile.ZipFile(archive) as zf:
+    with safe_open_zip(archive) as zf:
         for member in zf.infolist():
-            target = (destination / member.filename).resolve()
-            if root != target and root not in target.parents:
-                raise DownloadError(f"unsafe path in archive {archive.name}: {member.filename}")
-        zf.extractall(destination)
+            _check_member_path(root, destination, member.filename, archive)
+        try:
+            zf.extractall(destination)
+        except _EXTRACT_ERRORS as exc:
+            raise _corrupt_archive_error(archive, exc) from exc
 
 
 def find_named_files(root: Path, names: set[str]) -> list[Path]:
@@ -325,6 +460,7 @@ def run_capture(
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=timeout,
             input=input_text,
@@ -345,12 +481,15 @@ def run_stream(
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
     check: bool = True,
+    timeout: float | None = None,
 ) -> int:
     args = resolve_command(command, env)
     try:
-        result = subprocess.run(args, env=env, cwd=str(cwd) if cwd else None)
+        result = subprocess.run(args, env=env, cwd=str(cwd) if cwd else None, timeout=timeout)
     except FileNotFoundError as exc:
         raise CommandError(args, 127, str(exc)) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CommandError(args, 124, f"timed out after {timeout}s") from exc
     except KeyboardInterrupt:
         raise
     if check and result.returncode != 0:
@@ -373,17 +512,24 @@ def run_inherit(
 # ---------------------------------------------------------------------------
 
 
+def _discard(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _download_once(url: str, destination: Path, label: str, timeout: float) -> None:
     request = urllib.request.Request(
         url,
         headers={"User-Agent": f"gcc-env/{_version_string()}"},
     )
+    temp = destination.with_name(destination.name + ".part")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             total_header = response.headers.get("Content-Length")
             total = int(total_header) if total_header and total_header.isdigit() else 0
             destination.parent.mkdir(parents=True, exist_ok=True)
-            temp = destination.with_name(destination.name + ".part")
             downloaded = 0
             started = time.monotonic()
             last_update = 0.0
@@ -410,6 +556,15 @@ def _download_once(url: str, destination: Path, label: str, timeout: float) -> N
             if sys.stderr.isatty():
                 sys.stderr.write("\r" + " " * 78 + "\r")
                 sys.stderr.flush()
+            # ``HTTPResponse.read(n)`` returns a short body without raising when
+            # the peer closes the connection early, so compare against the
+            # announced Content-Length ourselves instead of trusting the EOF.
+            if total and downloaded != total:
+                raise DownloadError(
+                    f"download incomplete: got {downloaded} of {total} bytes",
+                    hint="The connection was cut short; check your network connection "
+                    "or proxy and retry.",
+                )
             os.replace(temp, destination)
             elapsed = max(time.monotonic() - started, 0.01)
             speed = downloaded / elapsed
@@ -417,17 +572,16 @@ def _download_once(url: str, destination: Path, label: str, timeout: float) -> N
             if total:
                 detail += f" in {elapsed:.1f}s ({format_bytes(speed)}/s)"
             info(detail)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-        temp = destination.with_name(destination.name + ".part")
-        try:
-            temp.unlink()
-        except OSError:
-            pass
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        _discard(temp)
         raise DownloadError(
             f"failed to download {url}: {exc}",
             hint="Check your network connection or set an HTTPS proxy. "
             "You can also pre-install micromamba/uv and put them on PATH.",
         ) from exc
+    except DownloadError:
+        _discard(temp)
+        raise
 
 
 def download(
@@ -508,18 +662,6 @@ def detect_shell() -> str:
     return "bash"
 
 
-def is_windows_path(path: str) -> bool:
-    return bool(re.match(r"^[A-Za-z]:[\\/]", path)) or path.startswith("\\\\")
-
-
-def normalize_newlines(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n")
-
-
-def tail(text: str, lines: int = 20) -> str:
-    return "\n".join(normalize_newlines(text).strip().splitlines()[-lines:])
-
-
 # ---------------------------------------------------------------------------
 # Interactive helpers and locking
 # ---------------------------------------------------------------------------
@@ -538,13 +680,88 @@ def confirm(prompt: str, *, default: bool = False) -> bool:
     return answer in {"y", "yes"}
 
 
-class FileLock:
-    """A tiny cross-platform lock to avoid concurrent mutations of ~/.ge."""
+def pid_alive(pid: int) -> bool:
+    """Return True if a process with *pid* currently exists (stdlib only).
 
-    def __init__(self, path: Path, *, stale_after: float = 6 * 3600) -> None:
+    ``os.kill(pid, 0)`` is not usable on Windows (it terminates the target), so
+    the Win32 API is queried through ctypes instead.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        process_query_limited_information = 0x1000
+        error_invalid_parameter = 87
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            # Invalid parameter -> no such pid; anything else (e.g. access
+            # denied for a protected process) means the process exists.
+            return ctypes.get_last_error() != error_invalid_parameter
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, but owned by another user
+    except OSError:
+        return False
+    return True
+
+
+class FileLock:
+    """A tiny cross-platform lock to avoid concurrent mutations of ~/.ge.
+
+    The lock file records ``"<pid> <timestamp>"``.  A file left behind by a
+    process that died (kill -9, CI timeout, crash) is recognised through its
+    pid and broken at once instead of waiting for the age limit.  When the pid
+    cannot be read the file's age decides (``stale_after``); a live holder is
+    only overridden after the much longer ``live_stale_after`` backstop, which
+    guards against the pid having been recycled by an unrelated process.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        stale_after: float = 30 * 60,
+        live_stale_after: float = 6 * 3600,
+    ) -> None:
         self.path = path
         self.stale_after = stale_after
+        self.live_stale_after = live_stale_after
         self._fd: int | None = None
+
+    def _holder_alive(self) -> bool | None:
+        """Whether the pid recorded in the lock file exists; None if unreadable."""
+        try:
+            content = self.path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        parts = content.split(maxsplit=1)
+        pid_text = parts[0] if parts else ""
+        if not (pid_text.isascii() and pid_text.isdigit()):
+            return None
+        return pid_alive(int(pid_text))
+
+    def _is_stale(self) -> bool:
+        alive = self._holder_alive()
+        if alive is False:
+            return True
+        try:
+            age = time.time() - self.path.stat().st_mtime
+        except OSError:
+            return True  # vanished meanwhile; nothing to break
+        limit = self.live_stale_after if alive else self.stale_after
+        return age > limit
 
     def __enter__(self) -> FileLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -558,11 +775,7 @@ class FileLock:
                 os.write(self._fd, f"{os.getpid()} {time.time():.0f}\n".encode())
                 return self
             except FileExistsError:
-                try:
-                    age = time.time() - self.path.stat().st_mtime
-                except OSError:
-                    age = self.stale_after + 1
-                if age > self.stale_after:
+                if self._is_stale():
                     try:
                         self.path.unlink()
                     except OSError:
