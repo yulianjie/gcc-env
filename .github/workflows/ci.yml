@@ -129,11 +129,14 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            root: /tmp/ge-standalone
           - os: macos-latest
+            root: /tmp/ge-standalone
           - os: windows-latest
+            root: C:/ge-standalone
     env:
-      GE_ROOT: ${{ runner.temp }}/ge-standalone
-      GE_INSTALL_DIR: ${{ runner.temp }}/ge-standalone-bin
+      GE_ROOT: ${{ matrix.root }}
+      GE_INSTALL_DIR: ${{ matrix.root }}-bin
       NO_COLOR: "1"
     steps:
       - uses: actions/checkout@v4

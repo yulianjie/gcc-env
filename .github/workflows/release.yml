@@ -65,12 +65,15 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            root: /tmp/ge-release
           - os: macos-latest
+            root: /tmp/ge-release
           - os: windows-latest
+            root: C:/ge-release
     env:
       GE_VERSION: ${{ github.ref_name }}
-      GE_ROOT: ${{ runner.temp }}/ge-release
-      GE_INSTALL_DIR: ${{ runner.temp }}/ge-release-bin
+      GE_ROOT: ${{ matrix.root }}
+      GE_INSTALL_DIR: ${{ matrix.root }}-bin
       NO_COLOR: "1"
     steps:
       - uses: actions/checkout@v4
