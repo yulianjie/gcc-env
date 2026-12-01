@@ -7,12 +7,15 @@ import json
 import os
 import shlex
 import sys
+import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
 from .activation import activation_script, deactivation_script, prompt_label, shell_environment
 from .bootstrap import Bootstrap
 from .bundle import bundle as bundle_binary
+from .clean import Cleaner, CleanResult
 from .cmake import render_toolchain, write_toolchain
 from .compiler import build_command
 from .config import Config
@@ -27,6 +30,7 @@ from .util import (
     configure_streams,
     detect_shell,
     error,
+    format_bytes,
     header,
     hint,
     info,
@@ -36,7 +40,9 @@ from .util import (
     print_table,
     run_inherit,
     shell_basename,
+    step,
     success,
+    warn,
     which,
 )
 
@@ -62,7 +68,7 @@ examples:
   ge c++ -- -std=c++20 main.cpp -o app
   eval "$(ge activate gcc13)"      fallback without the shell hook
   ge doctor                        check libstdc++/glibc portability
-  ge bundle ./app ./dist           copy runtime libraries for shipping
+  ge bundle ./app --dest ./dist   copy runtime libraries for shipping
 
 Run 'ge <command> --help' for command-specific help.
 """
@@ -88,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runtime", choices=["static", "shared", "bundle"])
     p.add_argument("--recreate", action="store_true", help="recreate an existing default env")
 
-    p = sub.add_parser("bootstrap", help="download micromamba and uv only")
+    p = sub.add_parser("bootstrap", help="locate, download, and verify micromamba and uv")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("create", help="create a GCC environment")
@@ -122,6 +128,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--yes", "-y", action="store_true", help="do not ask for confirmation")
 
+    p = sub.add_parser(
+        "clean",
+        help="reclaim disk space from caches and orphaned Python interpreters",
+        description=(
+            "Reclaim disk space under GE_ROOT without touching installed "
+            "environments: cached bootstrap archives, the uv cache, conda packages "
+            "no environment references any more, and uv-managed Python "
+            "interpreters that no environment's venv uses."
+        ),
+    )
+    p.add_argument(
+        "--downloads",
+        action="store_true",
+        help="delete cached bootstrap archives (cache/downloads)",
+    )
+    p.add_argument("--uv", action="store_true", help="prune the uv cache (uv cache clean)")
+    p.add_argument(
+        "--pkgs",
+        action="store_true",
+        help="delete unused conda packages and tarballs (micromamba clean --all)",
+    )
+    p.add_argument(
+        "--python",
+        action="store_true",
+        help="delete uv-managed interpreters no environment venv references",
+    )
+    p.add_argument("--all", action="store_true", help="clean everything listed above")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="only show what would be removed; delete nothing, run no external command",
+    )
+
     p = sub.add_parser("shell", help="open a shell with the toolchain activated")
     p.add_argument("name", nargs="?")
     p.add_argument("--shell", help="shell executable or bash/zsh/fish/pwsh/cmd")
@@ -149,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--auto",
         action="store_true",
-        help="internal: activate the globally active environment if one is set",
+        help=argparse.SUPPRESS,  # internal: used by the shell hook for auto-activation
     )
     p.add_argument(
         "--print-code",
@@ -207,7 +246,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("bundle", help="copy a binary and its GCC runtime into a portable directory")
     p.add_argument("binary", type=Path)
-    p.add_argument("--dest", type=Path, help="destination directory")
+    p.add_argument(
+        "--dest",
+        type=Path,
+        help=(
+            "destination directory; must be a dedicated directory "
+            "(--force replaces only bin/ and lib/)"
+        ),
+    )
     p.add_argument("--env", help="environment that built the binary")
     p.add_argument("--force", action="store_true")
 
@@ -474,6 +520,79 @@ def cmd_status(args, config: Config, manager: EnvManager) -> int:
 
 def cmd_remove(args, config: Config, manager: EnvManager) -> int:
     manager.remove(args.name, yes=args.yes)
+    # The prefix was a tree of hard links into mamba/pkgs; the space is still taken.
+    hint("cached packages kept; run 'ge clean --pkgs' to reclaim space")
+    return 0
+
+
+def _locate_tool(config: Config, tool: str) -> Path | None:
+    """Find uv/micromamba without downloading anything; None (and a warning) when absent."""
+    try:
+        return getattr(Bootstrap(config), tool)(install=False)
+    except GeError as exc:
+        warn(f"{tool} is not available ({exc.message}); skipping")
+        return None
+
+
+_CLEAN_HINT = "Pass --downloads, --uv, --pkgs, --python, or --all."
+
+
+def _report_clean(label: str, result: CleanResult, *, dry_run: bool) -> None:
+    """One summary line per category; the Cleaner itself prints per-item details."""
+    parts: list[str] = []
+    if result.removed:
+        verb = "would remove" if dry_run else "removed"
+        parts.append(f"{verb} {len(result.removed)} item(s) ({format_bytes(result.bytes_freed)})")
+    for summary in result.commands:
+        parts.append(f"{'would run' if dry_run else 'ran'} {summary}")
+    info(f"{label}: {'; '.join(parts)}" if parts else f"{label}: nothing to remove")
+
+
+def cmd_clean(args, config: Config, manager: EnvManager) -> int:
+    wants_pkgs = args.all or args.pkgs
+    wants_uv = args.all or args.uv
+    if not (wants_pkgs or wants_uv or args.downloads or args.python):
+        raise UsageError("nothing to clean was selected", hint=_CLEAN_HINT)
+    # Only the tools a selected step needs are looked up (never downloaded).
+    cleaner = Cleaner(
+        config,
+        micromamba=_locate_tool(config, "micromamba") if wants_pkgs else None,
+        uv=_locate_tool(config, "uv") if wants_uv else None,
+        dry_run=args.dry_run,
+    )
+    steps = (
+        ("downloads", args.all or args.downloads, cleaner.downloads),
+        ("uv cache", wants_uv, cleaner.uv_cache),
+        ("package cache", wants_pkgs, cleaner.pkgs),
+        ("python interpreters", args.all or args.python, cleaner.python),
+    )
+    if args.dry_run:
+        info("dry run: nothing will be removed and no external command will run")
+    items = commands = bytes_freed = 0
+    for label, selected, action in steps:
+        if not selected:
+            continue
+        step(f"cleaning {label}")
+        result = action()
+        _report_clean(label, result, dry_run=args.dry_run)
+        items += len(result.removed)
+        commands += len(result.commands)
+        bytes_freed += result.bytes_freed
+    if not items and not commands:
+        success("nothing to clean")
+        return 0
+    clauses: list[str] = []
+    if items:
+        verb = "would remove" if args.dry_run else "removed"
+        clauses.append(f"{verb} {items} item(s) ({format_bytes(bytes_freed)})")
+    if commands:
+        verb = "would run" if args.dry_run else "ran"
+        clauses.append(f"{verb} {commands} cache command(s)")
+    message = "; ".join(clauses)
+    if args.dry_run:
+        success(f"dry run: {message}; nothing was changed")
+    else:
+        success(message)
     return 0
 
 
@@ -530,6 +649,15 @@ def _print_hook_hint(shell: str, action: str) -> None:
     elif shell == "fish":
         hint("Enable it now: ge shell-init --shell fish | source")
         hint("For future shells: ge shell-init --install.")
+    elif shell in {"cmd", "cmd.exe"}:
+        # cmd.exe cannot host a shell function, so 'shell-init --install' would
+        # only fail; point the user at the manual, workable path instead.
+        hint("cmd.exe does not support automatic activation (no shell hook).")
+        hint("Activate manually instead:")
+        hint(f"  ge {action} --shell cmd --print-code > ge-{action}.cmd")
+        hint(f"  ge-{action}.cmd")
+        hint("Or inline: for /f \"tokens=*\" %i in ('ge activate NAME --print-code') do %i")
+        hint("For automatic activation, use PowerShell instead of cmd.exe.")
     else:
         hint("Install the shell hook with: ge shell-init --install")
 
@@ -703,6 +831,37 @@ def cmd_toolchain(args, config: Config, manager: EnvManager) -> int:
     return 0
 
 
+def _short_sha256(value: str | None) -> str:
+    return value[:12] if value else "unpinned"
+
+
+# Every variable ge reads, in the order the README documents them.  The test
+# suite compares this with bootstrap._OVERRIDE_VARS so the two cannot drift.
+_CONFIG_ENV_VARS = (
+    "GE_ROOT",
+    "GE_GCC",
+    "GE_SYSROOT",
+    "GE_PYTHON",
+    "GE_RUNTIME",
+    "GE_CONDA_CHANNELS",
+    "GE_MAMBA_ROOT",
+    "GE_UV",
+    "GE_MICROMAMBA",
+    "GE_UV_URL",
+    "GE_MICROMAMBA_URL",
+    "GE_UV_VERSION",
+    "GE_MICROMAMBA_VERSION",
+    "GE_UV_SHA256",
+    "GE_MICROMAMBA_SHA256",
+    "GE_ALLOW_INSECURE_BOOTSTRAP_URL",
+    "GE_DOWNLOAD_TIMEOUT",
+    "GE_SOLVE_TIMEOUT",
+    "GE_VENV_TIMEOUT",
+    "NO_COLOR",
+    "GE_NO_COLOR",
+)
+
+
 def cmd_config(args, config: Config, manager: EnvManager) -> int:
     data = config.as_dict()
     if args.json:
@@ -723,9 +882,33 @@ def cmd_config(args, config: Config, manager: EnvManager) -> int:
     print(f"conda channels   : {', '.join(data['channels'])}")
     print(f"mamba root       : {data['mamba_root']}")
     print(f"config file      : {data['config_file']}")
+    print(f"download timeout : {data['download_timeout']:g} s")
+    print(f"solve timeout    : {data['solve_timeout']:g} s")
+    print(f"venv timeout     : {data['venv_timeout']:g} s")
     print()
-    print("Environment variables: GE_ROOT, GE_GCC, GE_SYSROOT, GE_PYTHON,")
-    print("GE_RUNTIME, GE_CONDA_CHANNELS, GE_MAMBA_ROOT, GE_UV, GE_MICROMAMBA.")
+    bootstrap = data["bootstrap"]
+    uv_sha = _short_sha256(bootstrap["uv_sha256"])
+    mamba_sha = _short_sha256(bootstrap["micromamba_sha256"])
+    print("bootstrap:")
+    print(f"  uv              : {bootstrap['uv_version']}  (sha256 {uv_sha})")
+    print(f"  micromamba      : {bootstrap['micromamba_version']}  (sha256 {mamba_sha})")
+    overrides = bootstrap["overrides"]
+    if overrides:
+        print("  overrides       :")
+        for name, value in overrides.items():
+            print(f"    {name}={value}")
+    else:
+        print("  overrides       : none")
+    print()
+    print("Environment variables:")
+    listing = textwrap.wrap(
+        ", ".join(_CONFIG_ENV_VARS) + ".",
+        width=86,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    for line in listing:
+        print(f"  {line}")
     return 0
 
 
@@ -741,9 +924,14 @@ def cmd_version(args, config: Config, manager: EnvManager) -> int:
 # Manual parsers for compiler and run commands
 # ---------------------------------------------------------------------------
 
+# Compiler aliases that select the C++ driver (anything else selects the C one).
+_CXX_KINDS = {"c++", "g++"}
+_COMPILER_KINDS = {"cc", "gcc", "c++", "g++"}
+_RUNTIME_MODES = ("static", "shared", "bundle")
+
 
 def _compiler_help(kind: str, prog: str) -> str:
-    language = "C++" if kind == "c++" else "C"
+    language = "C++" if kind in _CXX_KINDS else "C"
     return f"""\
 usage: {prog} [ge options] [--] <compiler arguments...>
 
@@ -760,6 +948,14 @@ examples:
   {prog} -- -std=c++20 main.cpp -o app
   {prog} --env gcc13 -- -O2 -c main.cpp
 """
+
+
+def _validate_runtime(runtime: str) -> None:
+    if runtime not in _RUNTIME_MODES:
+        raise UsageError(
+            f"invalid runtime policy {runtime!r}",
+            hint="Use static, shared, or bundle.",
+        )
 
 
 def _compiler_command(kind: str, tokens: list[str]) -> int:
@@ -791,10 +987,12 @@ def _compiler_command(kind: str, tokens: list[str]) -> int:
                 raise UsageError("--runtime needs a value")
             runtime = tokens[index + 1]
             index += 2
+            _validate_runtime(runtime)
             continue
         if token.startswith("--runtime="):
             runtime = token.split("=", 1)[1]
             index += 1
+            _validate_runtime(runtime)
             continue
         if token == "--print-command":
             print_command = True
@@ -809,7 +1007,7 @@ def _compiler_command(kind: str, tokens: list[str]) -> int:
     env = _resolve(manager, env_name)
     command = build_command(
         env,
-        language="c++" if kind == "c++" else "c",
+        language="c++" if kind in _CXX_KINDS else "c",
         args=compiler_args,
         runtime=runtime,
     )
@@ -846,15 +1044,23 @@ def _run_command_manual(tokens: list[str]) -> int:
     elif tokens and tokens[0].startswith("--env="):
         env_name = tokens[0].split("=", 1)[1]
         tokens = tokens[1:]
-    elif tokens and tokens[0] == "--":
-        tokens = tokens[1:]
     elif tokens and not tokens[0].startswith("-") and "--" in tokens:
+        # `ge run NAME -- cmd ...`: the first word names the environment.
         env_name = tokens[0]
-        sep = tokens.index("--")
-        tokens = tokens[sep + 1 :]
-    elif tokens and tokens[0] == "--":
-        tokens = tokens[1:]
+        tokens = tokens[tokens.index("--") + 1 :]
+    elif tokens and not tokens[0].startswith("-"):
+        # No '--' separator. Treat the first word as the command (legacy form)
+        # unless it is an installed environment, in which case the user most
+        # likely forgot the separator and would get a confusing exit 127.
+        manager = _manager()
+        if _is_installed_env(manager, tokens[0]):
+            raise UsageError(
+                f"pass '--' before the command (found environment {tokens[0]!r})",
+                hint=f"Use 'ge run {tokens[0]} -- {shlex.join(tokens[1:])}'.",
+            )
 
+    # A single leading '--' (after any options) separates ge's arguments from
+    # the command; everything after it is passed through verbatim.
     if tokens and tokens[0] == "--":
         tokens = tokens[1:]
     if not tokens:
@@ -866,77 +1072,95 @@ def _run_command_manual(tokens: list[str]) -> int:
     return run_inherit(tokens, env=shell_environment(env))
 
 
+def _is_installed_env(manager: EnvManager, name: str) -> bool:
+    """Return True if *name* is an environment installed under GE_ROOT."""
+    try:
+        validate_env_name(name)
+    except GeError:
+        return False
+    return manager.env_root(name).is_dir()
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    configure_streams()
-    if argv and argv[0] in {"cc", "c++", "gcc", "g++"}:
-        try:
-            return _compiler_command(argv[0], argv[1:])
-        except GeError as exc:
-            error(exc.message)
-            if exc.hint:
-                hint(exc.hint)
-            return exc.exit_code
-        except KeyboardInterrupt:
-            return 130
-    if argv and argv[0] == "run":
-        try:
-            return _run_command_manual(argv[1:])
-        except GeError as exc:
-            error(exc.message)
-            if exc.hint:
-                hint(exc.hint)
-            return exc.exit_code
-        except KeyboardInterrupt:
-            return 130
+def _report(exc: GeError) -> int:
+    """Print a user-facing error and return its process exit code."""
+    error(exc.message)
+    if exc.hint:
+        hint(exc.hint)
+    return exc.exit_code
 
-    parser = build_parser()
-    args = parser.parse_args(argv)
+
+def _run(action: Callable[[], int]) -> int:
+    """Execute *action* and translate expected failures into exit codes.
+
+    Every entry point (compiler aliases, ``ge run``, and the argparse dispatch)
+    shares this so that ``GeError``, ``OSError`` (e.g. an unwritable ``~/.ge``
+    or a full disk), ``KeyboardInterrupt`` and a closed stdout are reported as
+    a single-line message instead of a traceback.
+    """
     try:
-        config = Config.load()
-        config.ensure_layout()
-        manager = EnvManager(config)
-        dispatch = {
-            "setup": cmd_setup,
-            "bootstrap": cmd_bootstrap,
-            "create": cmd_create,
-            "list": cmd_list,
-            "ls": cmd_list,
-            "info": cmd_info,
-            "use": cmd_use,
-            "switch": cmd_use,
-            "current": cmd_current,
-            "status": cmd_status,
-            "remove": cmd_remove,
-            "rm": cmd_remove,
-            "shell": cmd_shell,
-            "activate": cmd_activate,
-            "deactivate": cmd_deactivate,
-            "shell-init": cmd_shell_init,
-            "doctor": cmd_doctor,
-            "bundle": cmd_bundle,
-            "toolchain": cmd_toolchain,
-            "config": cmd_config,
-            "version": cmd_version,
-        }
-        handler = dispatch.get(args.command)
-        if handler is None:
-            raise UsageError(f"unknown command: {args.command}")
-        return handler(args, config, manager)
+        return action()
     except GeError as exc:
-        error(exc.message)
-        if exc.hint:
-            hint(exc.hint)
-        return exc.exit_code
+        return _report(exc)
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:
         return 0
+    except OSError as exc:
+        error(f"{type(exc).__name__}: {exc}")
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    configure_streams()
+    if argv and argv[0] in _COMPILER_KINDS:
+        kind, tokens = argv[0], argv[1:]
+        return _run(lambda: _compiler_command(kind, tokens))
+    if argv and argv[0] == "run":
+        tokens = argv[1:]
+        return _run(lambda: _run_command_manual(tokens))
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    dispatch = {
+        "setup": cmd_setup,
+        "bootstrap": cmd_bootstrap,
+        "create": cmd_create,
+        "list": cmd_list,
+        "ls": cmd_list,
+        "info": cmd_info,
+        "use": cmd_use,
+        "switch": cmd_use,
+        "current": cmd_current,
+        "status": cmd_status,
+        "remove": cmd_remove,
+        "rm": cmd_remove,
+        "clean": cmd_clean,
+        "shell": cmd_shell,
+        "activate": cmd_activate,
+        "deactivate": cmd_deactivate,
+        "shell-init": cmd_shell_init,
+        "doctor": cmd_doctor,
+        "bundle": cmd_bundle,
+        "toolchain": cmd_toolchain,
+        "config": cmd_config,
+        "version": cmd_version,
+    }
+
+    def dispatch_command() -> int:
+        handler = dispatch.get(args.command)
+        if handler is None:
+            raise UsageError(f"unknown command: {args.command}")
+        config = Config.load()
+        manager = EnvManager(config)
+        return handler(args, config, manager)
+
+    return _run(dispatch_command)
 
 
 if __name__ == "__main__":  # pragma: no cover
