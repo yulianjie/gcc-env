@@ -21,10 +21,13 @@ jobs:
       - run: uv run pytest -m "not integration" -q
       - run: uv build
       - run: uvx twine check dist/*
+      # The standalone installers are release assets too, so a mirror or a
+      # pinned installation can fetch the exact script that shipped with a tag.
+      - run: cp install.sh install.ps1 dist/
       - name: Write checksums
         run: |
           cd dist
-          sha256sum *.whl *.tar.gz > SHA256SUMS
+          sha256sum *.whl *.tar.gz install.sh install.ps1 > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -47,10 +50,48 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
+          gh release create "${GITHUB_REF_NAME}" dist/*.whl dist/*.tar.gz dist/install.sh dist/install.ps1 dist/SHA256SUMS \
             --title "gcc-env ${GITHUB_REF_NAME}" \
             --generate-notes \
             --verify-tag
+
+  standalone-smoke:
+    name: standalone installer installs the release (${{ matrix.os }})
+    needs: github-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: windows-latest
+    env:
+      GE_VERSION: ${{ github.ref_name }}
+      GE_ROOT: ${{ runner.temp }}/ge-release
+      GE_INSTALL_DIR: ${{ runner.temp }}/ge-release-bin
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      # Exactly what the README tells a user without Python to run, pinned to
+      # the tag that was just published.
+      - name: install.sh installs the released wheel
+        if: runner.os != 'Windows'
+        run: |
+          sh ./install.sh
+          test "$("$GE_INSTALL_DIR/ge" --version)" = "gcc-env ${GITHUB_REF_NAME#v}"
+          test -f "$GE_ROOT/standalone/install.json"
+      - name: install.ps1 installs the released wheel
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./install.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = "gcc-env " + $env:GITHUB_REF_NAME.TrimStart("v")
+          $actual = & "$env:GE_INSTALL_DIR\ge.exe" --version
+          if ($actual -ne $expected) { Write-Error "expected '$expected', got '$actual'"; exit 1 }
+          if (-not (Test-Path "$env:GE_ROOT\standalone\install.json")) { exit 1 }
 
   pypi:
     name: publish to PyPI (optional)

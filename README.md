@@ -47,11 +47,16 @@ system compiler, ABI-incompatible `libstdc++`, and build scripts that cache
 
 ## Requirements
 
-- Python **3.11+** (to run `ge` itself)
+- **No Python of your own** is needed with the standalone installer: it brings
+  a pinned CPython 3.12 from python-build-standalone and only needs `sh` plus
+  `curl` or `wget` on Linux/macOS, or PowerShell 5.1+ with `tar.exe`
+  (Windows 10 1803+) on Windows. Installing through pip, uv, or pipx instead
+  needs Python **3.11+** to run `ge` itself.
 - Network access for the first bootstrap: **conda-forge** (the GCC toolchain),
-  **micro.mamba.pm** (the micromamba release), **GitHub** (uv releases and, when
-  uv has to download one, CPython builds), and **pypi.org** (the `pip` seed and
-  build tools such as cmake/ninja)
+  **micro.mamba.pm** (the micromamba release), **GitHub** (uv releases, the
+  standalone installer's CPython and wheel, and — when uv has to download one —
+  CPython builds), and **pypi.org** (the `pip` seed and build tools such as
+  cmake/ninja)
 - ~1 GB disk space per toolchain (shared package caches reduce this)
 
 `ge` uses the first **micromamba** and **uv** it finds: the `GE_MICROMAMBA`/
@@ -61,7 +66,69 @@ none of these provides the tool does it download the pinned release into
 
 ## Installation
 
-Install as a standalone uv tool (recommended):
+`ge` is a Python package, so it installs like any other — but Python is only
+needed to *run* it, never to install it. Pick whichever fits the machine:
+
+### Standalone installer (no Python required)
+
+Like uv's own installer, this one is self-contained: it downloads a **pinned**
+CPython from [python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+(the same builds uv uses) and the gcc-env wheel from the latest GitHub
+Release, verifies both against SHA-256 digests before anything is extracted,
+and installs everything under `~/.ge/standalone` with a launcher in
+`~/.local/bin`:
+
+```console
+# Linux / macOS / WSL
+curl -fsSL https://raw.githubusercontent.com/yulianjie/gcc-env/main/install.sh | sh
+
+# Windows, PowerShell 5.1 or later
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/yulianjie/gcc-env/main/install.ps1 | iex"
+```
+
+Then open a new shell and run:
+
+```console
+ge --version
+ge setup
+```
+
+Both scripts are also attached to every release and covered by its
+`SHA256SUMS`, so a mirror can serve them from
+`https://github.com/yulianjie/gcc-env/releases/download/v<version>/` instead
+of `main`.
+
+Running the installer again upgrades in place (a runtime of the same pin is
+reused, older ones are removed). Uninstall with
+`rm -rf ~/.ge/standalone ~/.local/bin/ge`, or on Windows
+`Remove-Item -Recurse -Force "$env:USERPROFILE\.ge\standalone", "$env:USERPROFILE\.local\bin\ge.exe"`.
+The installer takes no arguments (it is piped into `sh`/`iex`), so it is
+configured through environment variables:
+
+- `GE_VERSION` — the release to install: `latest` (default), `0.3.3`, or `v0.3.3`.
+- `GE_INSTALL_DIR` — where the launcher goes (`~/.local/bin`, or `$XDG_BIN_HOME`).
+- `GE_STANDALONE_DIR` — where the runtime lives (`$GE_ROOT/standalone`).
+- `GE_WHEEL` — install this local wheel instead of downloading one.
+- `GE_WHEEL_URL` + `GE_WHEEL_SHA256` — fetch the wheel from a mirror. An
+  override without its checksum is refused before any network access, exactly
+  like the bootstrap downloads below.
+- `GE_PYTHON_ARCHIVE` — use a local python-build-standalone `install_only` archive.
+- `GE_PYTHON_URL` + `GE_PYTHON_SHA256` — fetch CPython from a mirror.
+- `GE_ALLOW_INSECURE_BOOTSTRAP_URL` — `1` allows non-`https://` override URLs
+  (isolated networks only).
+- `GE_FORCE` — `1` replaces a `ge` launcher that this installer did not create
+  (for example one from `uv tool install`).
+
+Local files are trusted as they are; the matching `*_SHA256` variable checks
+them when set. Archives are cached in `~/.ge/cache/downloads`, which
+`ge clean --downloads` empties. The launcher runs the runtime in Python's
+isolated mode (`-I` on Unix, a `python._pth` file on Windows), so a stray
+`PYTHONHOME`/`PYTHONPATH` — from `uv run`, an activated conda environment, an
+embedded-Python application — cannot break `ge`.
+
+### With uv, pipx, or pip (Python 3.11+)
+
+Install as a standalone uv tool (recommended when uv is already on the machine):
 
 ```console
 uv tool install gcc-env
@@ -238,6 +305,7 @@ Use `ge COMMAND --help` for details. A few options deserve a note:
 │   ├── downloads/       # bootstrap archives for uv and micromamba
 │   └── uv/              # uv cache
 ├── python/              # uv-managed Python interpreters
+├── standalone/          # private CPython + gcc-env written by install.sh / install.ps1
 ├── mamba/               # micromamba root prefix and package cache
 ├── envs/
 │   └── gcc13/
@@ -517,6 +585,9 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 - Default sysroot: **glibc 2.17**, the conda-forge default, for broad
   compatibility. Use `--sysroot 2.28` or `2.39` when you need newer glibc APIs.
 - Native `x86_64` and `aarch64` are supported.
+- glibc distributions only: the pinned micromamba and the standalone
+  installer's CPython are glibc builds, so Alpine and other musl systems are
+  not supported (use a glibc container).
 - WSL is a normal Linux platform; the same commands work unchanged.
 
 ### macOS
@@ -543,18 +614,24 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 - `ge shell` starts PowerShell (or `cmd` if PowerShell is unavailable) with the
   environment applied. `ge activate --shell powershell` prints code for
   `Invoke-Expression`.
+- The standalone installer needs PowerShell 5.1+ and `tar.exe` (Windows 10
+  1803+). Its `ge.exe` is the launcher pip generates, so no `.cmd` wrapper is
+  involved; `x86_64` only, as above.
 
 ## CI/CD
 
 The repository contains:
 
 - `ci.yml`: unit tests on Linux/macOS/Windows and Python 3.11–3.13, lint, build,
-  plus real toolchain integration tests on Linux and platform smoke tests on
-  macOS/Windows.
+  real toolchain integration tests on Linux and platform smoke tests on
+  macOS/Windows, plus the standalone installer: on all three operating systems
+  against the freshly built wheel, and inside a `debian:bookworm-slim`
+  container that has no Python at all against the real latest release.
 - `release.yml`: on a `v*` tag, builds an sdist and wheel, verifies the wheel,
-  creates a **GitHub Release** with the artifacts and SHA-256 checksums, and can
-  optionally publish to PyPI when the `PYPI_PUBLISH` repository variable and
-  `PYPI_API_TOKEN` secret are configured.
+  creates a **GitHub Release** with the artifacts, `install.sh`/`install.ps1`
+  and SHA-256 checksums, smoke-tests both installers against that fresh
+  release, and can optionally publish to PyPI when the `PYPI_PUBLISH`
+  repository variable and `PYPI_API_TOKEN` secret are configured.
 
 Create a release (the version lives in `src/gcc_env/__init__.py` and is read
 from there by hatchling):
@@ -576,9 +653,10 @@ uv run pytest -m integration   # network + several hundred MB
 ```
 
 The integration tests create real environments (`ge-it-*`) under `~/.ge` and
-remove them afterward. `GE_INTEGRATION_ROOT` exists only for them: it points
-the integration tests at another root (falling back to `GE_ROOT`) and is not
-read by `ge` itself.
+remove them afterward; they also run `install.sh`/`install.ps1` end to end
+against a scratch `GE_ROOT`. `GE_INTEGRATION_ROOT` exists only for them: it
+points the integration tests at another root (falling back to `GE_ROOT`) and is
+not read by `ge` itself.
 
 Project layout:
 
@@ -609,6 +687,9 @@ src/gcc_env/
 
 - Each environment owns a full toolchain prefix; this is intentional isolation,
   not a lightweight multiplexer. Package caches are shared.
+- The standalone runtime under `~/.ge/standalone` is private to `ge`:
+  `ge create` still downloads the venv's CPython into `~/.ge/python`, so a
+  standalone install costs one extra ~30 MB interpreter.
 - The Python venv is optional (`--no-python`), but `ge doctor` tool checks and
   `ge toolchain` CMake/Ninja convenience depend on it.
 - A statically linked libstdc++ is excellent for executables, but shared

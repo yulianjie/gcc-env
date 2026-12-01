@@ -316,3 +316,153 @@ def test_platform_smoke(tmp_path: Path) -> None:
         assert doctor["ok"] is True, doctor
     finally:
         remove_env(name)
+
+
+# ---------------------------------------------------------------------------
+# Standalone installer (install.sh / install.ps1)
+# ---------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parents[1]
+_INSTALLER_VARS = (
+    "GE_VERSION",
+    "GE_STANDALONE_DIR",
+    "GE_WHEEL",
+    "GE_WHEEL_URL",
+    "GE_WHEEL_SHA256",
+    "GE_PYTHON_ARCHIVE",
+    "GE_PYTHON_URL",
+    "GE_PYTHON_SHA256",
+    "GE_ALLOW_INSECURE_BOOTSTRAP_URL",
+    "GE_FORCE",
+)
+
+
+def _build_wheel(destination: Path) -> Path:
+    """A minimal, valid wheel of the real package: no build tool is needed to
+    exercise the installer, which only cares about pip installing a pure wheel
+    with a ``ge`` console script."""
+    import zipfile
+
+    from gcc_env import __version__
+
+    package = ROOT / "src" / "gcc_env"
+    files = sorted(p for p in package.rglob("*.py"))
+    dist_info = f"gcc_env-{__version__}.dist-info"
+    wheel = destination / f"gcc_env-{__version__}-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in files:
+            archive.write(path, f"gcc_env/{path.relative_to(package).as_posix()}")
+        metadata = [
+            (
+                "METADATA",
+                f"Metadata-Version: 2.1\nName: gcc-env\nVersion: {__version__}\n"
+                "Summary: gcc-env test wheel\nRequires-Python: >=3.11\n",
+            ),
+            (
+                "WHEEL",
+                "Wheel-Version: 1.0\nGenerator: gcc-env-tests\nRoot-Is-Purelib: true\n"
+                "Tag: py3-none-any\n",
+            ),
+            ("entry_points.txt", "[console_scripts]\nge = gcc_env.cli:main\n"),
+        ]
+        record = [f"gcc_env/{path.relative_to(package).as_posix()}," for path in files]
+        record += [f"{dist_info}/{name}," for name, _ in metadata] + [f"{dist_info}/RECORD,"]
+        for name, text in metadata:
+            archive.writestr(f"{dist_info}/{name}", text)
+        archive.writestr(f"{dist_info}/RECORD", "\n".join(record) + "\n")
+    return wheel
+
+
+def _installer_environment(root: Path, install_dir: Path, wheel: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    for name in _INSTALLER_VARS:
+        env.pop(name, None)
+    env.update(
+        GE_ROOT=str(root),
+        GE_INSTALL_DIR=str(install_dir),
+        GE_WHEEL=str(wheel),
+        NO_COLOR="1",
+    )
+    return env
+
+
+def _run_installer(env: dict[str, str], timeout: int = 1500) -> subprocess.CompletedProcess[str]:
+    if sys.platform == "win32":
+        command = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ROOT / "install.ps1"),
+        ]
+    else:
+        command = ["sh", str(ROOT / "install.sh")]
+    return subprocess.run(
+        command,
+        env=env,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        cwd=str(ROOT),
+        timeout=timeout,
+    )
+
+
+def test_standalone_installer_end_to_end(tmp_path: Path) -> None:
+    """The installer builds a working `ge` from a pinned CPython plus a wheel,
+    on a root that no system Python knows about, and is idempotent."""
+    from gcc_env import __version__
+
+    root, install_dir = tmp_path / "ge", tmp_path / "bin"
+    env = _installer_environment(root, install_dir, _build_wheel(tmp_path))
+    try:
+        first = _run_installer(env)
+        assert first.returncode == 0, f"stdout:\n{first.stdout}\nstderr:\n{first.stderr}"
+        assert "CPython 3.12" in first.stdout + first.stderr
+
+        launcher = install_dir / ("ge.exe" if sys.platform == "win32" else "ge")
+        assert launcher.is_file()
+        version = subprocess.run(
+            [str(launcher), "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(tmp_path),
+        )
+        assert version.returncode == 0, version.stderr
+        assert version.stdout.strip() == f"gcc-env {__version__}"
+
+        # Everything the installer created lives under GE_ROOT; the receipt
+        # records what was installed.
+        receipt = json.loads((root / "standalone" / "install.json").read_text(encoding="utf-8"))
+        assert receipt["version"] == __version__
+        assert receipt["python"].startswith("cpython-3.12")
+        assert receipt["install_dir"] == str(install_dir)
+        assert (root / "standalone" / receipt["python"]).is_dir()
+        assert list((root / "cache" / "downloads").glob("cpython-3.12*-install_only.tar.gz"))
+
+        # The launcher runs ge's own CLI, not just --version.
+        config = subprocess.run(
+            [str(launcher), "config", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(tmp_path),
+        )
+        assert config.returncode == 0, config.stderr
+        assert json.loads(config.stdout)["root"] == str(root)
+
+        # Running the installer again reuses the runtime and still succeeds.
+        again = _run_installer(env)
+        assert again.returncode == 0, f"stdout:\n{again.stdout}\nstderr:\n{again.stderr}"
+        assert "using the existing CPython runtime" in again.stdout + again.stderr
+        assert "downloading" not in again.stdout + again.stderr
+    finally:
+        from gcc_env.util import rmtree
+
+        rmtree(root)
+        rmtree(install_dir)

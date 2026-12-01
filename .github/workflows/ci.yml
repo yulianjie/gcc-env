@@ -119,3 +119,73 @@ jobs:
           name: gcc-env-dist
           path: dist/
           if-no-files-found: error
+
+  standalone:
+    name: standalone installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: windows-latest
+    env:
+      GE_ROOT: ${{ runner.temp }}/ge-standalone
+      GE_INSTALL_DIR: ${{ runner.temp }}/ge-standalone-bin
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv build --wheel
+      # The installer must work on a machine whose PATH has no Python for ge:
+      # it downloads its own pinned CPython and only needs the wheel.
+      - name: Install from the built wheel, verify, and re-run (idempotent)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export GE_WHEEL="$(ls dist/*.whl | head -n 1)"
+          sh ./install.sh
+          "$GE_INSTALL_DIR/ge" --version
+          "$GE_INSTALL_DIR/ge" version --json
+          test -f "$GE_ROOT/standalone/install.json"
+          sh ./install.sh 2>&1 | grep -F "using the existing CPython runtime"
+      - name: Install from the built wheel, verify, and re-run (idempotent)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:GE_WHEEL = (Get-ChildItem dist/*.whl | Select-Object -First 1).FullName
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./install.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:GE_INSTALL_DIR\ge.exe" --version
+          & "$env:GE_INSTALL_DIR\ge.exe" version --json
+          if (-not (Test-Path "$env:GE_ROOT\standalone\install.json")) { exit 1 }
+          $again = powershell -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $again.Contains("using the existing CPython runtime")) {
+            Write-Error "the second run did not reuse the runtime: $again"
+            exit 1
+          }
+
+  standalone-no-python:
+    name: standalone installer on a machine without Python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # debian:bookworm-slim ships no Python at all; the installer resolves the
+      # real latest GitHub Release through its SHA256SUMS and runs the result.
+      - name: Install the latest release inside debian:bookworm-slim
+        run: |
+          docker run --rm -v "$PWD:/src:ro" debian:bookworm-slim sh -ec '
+            apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+            ! command -v python3 && ! command -v python
+            sh /src/install.sh
+            ! command -v python3
+            "$HOME/.local/bin/ge" --version
+            "$HOME/.local/bin/ge" version --json
+            cat "$HOME/.ge/standalone/install.json"
+          '

@@ -42,11 +42,14 @@ Linux 完全一致。
 
 ## 环境要求
 
-- Python **3.11+**（运行 `ge` 本身）
+- 使用独立安装器时**不需要你自己的 Python**：它会自带钉住版本的 CPython 3.12
+  （python-build-standalone），在 Linux/macOS 上只需要 `sh` 以及 `curl` 或
+  `wget`，在 Windows 上需要 PowerShell 5.1+ 和 `tar.exe`（Windows 10 1803+）。
+  如果改为通过 pip、uv 或 pipx 安装，则运行 `ge` 本身需要 Python **3.11+**。
 - 首次 bootstrap 需要联网访问：**conda-forge**（GCC 工具链）、
-  **micro.mamba.pm**（micromamba 发行版）、**GitHub**（uv 发行版；uv 需要下载
-  CPython 时也从这里获取）以及 **pypi.org**（`pip` 种子和 cmake/ninja 等构建
-  工具）
+  **micro.mamba.pm**（micromamba 发行版）、**GitHub**（uv 发行版、独立安装器
+  的 CPython 与 wheel；uv 需要下载 CPython 时也从这里获取）以及
+  **pypi.org**（`pip` 种子和 cmake/ninja 等构建工具）
 - 每个工具链约 1 GB 磁盘空间（共享包缓存可以减少占用）
 
 `ge` 按顺序使用找到的第一个 **micromamba** 和 **uv**：先看 `GE_MICROMAMBA`/
@@ -56,7 +59,63 @@ GCC。
 
 ## 安装
 
-推荐使用 uv 安装为独立工具：
+`ge` 是一个 Python 包，所以可以像其他包一样安装——但 Python 只用来*运行*它，
+安装时从来不需要。按机器情况任选其一：
+
+### 独立安装器（不需要 Python）
+
+与 uv 自己的安装器一样，它是自包含的：从
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+（uv 使用的同一批构建）下载一个**钉住版本**的 CPython，再从最新的 GitHub
+Release 下载 gcc-env wheel，在解压任何内容之前先用 SHA-256 摘要校验二者，然后
+把一切安装到 `~/.ge/standalone`，并在 `~/.local/bin` 放置启动器：
+
+```console
+# Linux / macOS / WSL
+curl -fsSL https://raw.githubusercontent.com/yulianjie/gcc-env/main/install.sh | sh
+
+# Windows，PowerShell 5.1 或更高
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/yulianjie/gcc-env/main/install.ps1 | iex"
+```
+
+然后打开一个新 shell 并运行：
+
+```console
+ge --version
+ge setup
+```
+
+两个脚本也会作为附件随每个 Release 发布，并计入其 `SHA256SUMS`，因此镜像可以
+从 `https://github.com/yulianjie/gcc-env/releases/download/v<version>/` 提供
+它们，而不必使用 `main` 分支。
+
+再次运行安装器会原地升级（同一钉住版本的运行时会被复用，旧版本会被删除）。
+卸载：`rm -rf ~/.ge/standalone ~/.local/bin/ge`，Windows 上为
+`Remove-Item -Recurse -Force "$env:USERPROFILE\.ge\standalone", "$env:USERPROFILE\.local\bin\ge.exe"`。
+安装器不接受参数（它被管道送入 `sh`/`iex`），因此通过环境变量配置：
+
+- `GE_VERSION` — 要安装的发行版：`latest`（默认）、`0.3.3` 或 `v0.3.3`。
+- `GE_INSTALL_DIR` — 启动器的位置（`~/.local/bin`，或 `$XDG_BIN_HOME`）。
+- `GE_STANDALONE_DIR` — 运行时的位置（`$GE_ROOT/standalone`）。
+- `GE_WHEEL` — 安装这个本地 wheel，而不是下载。
+- `GE_WHEEL_URL` + `GE_WHEEL_SHA256` — 从镜像获取 wheel。没有校验和的覆盖会在
+  任何网络访问之前被拒绝，与下文的 bootstrap 下载完全一致。
+- `GE_PYTHON_ARCHIVE` — 使用本地的 python-build-standalone `install_only` 压缩包。
+- `GE_PYTHON_URL` + `GE_PYTHON_SHA256` — 从镜像获取 CPython。
+- `GE_ALLOW_INSECURE_BOOTSTRAP_URL` — `1` 允许非 `https://` 的覆盖 URL（仅限
+  隔离网络）。
+- `GE_FORCE` — `1` 替换并非由本安装器创建的 `ge` 启动器（例如来自
+  `uv tool install` 的那个）。
+
+本地文件按原样信任；设置对应的 `*_SHA256` 变量时会校验它们。压缩包缓存在
+`~/.ge/cache/downloads`，`ge clean --downloads` 会清空它。启动器以 Python 的隔离
+模式运行运行时（Unix 上是 `-I`，Windows 上是一个 `python._pth` 文件），因此来自
+`uv run`、已激活的 conda 环境或内嵌 Python 的应用残留的 `PYTHONHOME`/`PYTHONPATH`
+都不会弄坏 `ge`。
+
+### 通过 uv、pipx 或 pip（Python 3.11+）
+
+推荐使用 uv 安装为独立工具（机器上已有 uv 时）：
 
 ```console
 uv tool install gcc-env
@@ -224,6 +283,7 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 │   ├── downloads/       # uv 和 micromamba 的 bootstrap 压缩包
 │   └── uv/              # uv 缓存
 ├── python/              # uv 管理的 Python 解释器
+├── standalone/          # install.sh / install.ps1 写入的私有 CPython + gcc-env
 ├── mamba/               # micromamba root prefix / 包缓存
 ├── envs/
 │   └── gcc13/
@@ -480,6 +540,8 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 - 默认 sysroot 为 **glibc 2.17**，兼容性最广；需要更新的 glibc API 时可用
   `--sysroot 2.28` 或 `2.39`。
 - 支持 `x86_64` 和 `aarch64`。
+- 仅限 glibc 发行版：钉住版本的 micromamba 和独立安装器的 CPython 都是 glibc
+  构建，Alpine 等 musl 系统不支持（请使用 glibc 容器）。
 - WSL 就是普通 Linux，命令完全一致。
 
 ### macOS
@@ -501,15 +563,21 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 - 默认静态运行时生成的 `.exe` 只依赖 Windows UCRT，便于分发。
 - `ge shell` 会启动 PowerShell（不可用时用 `cmd`）并注入环境。
   `ge activate --shell powershell` 打印可供 `Invoke-Expression` 使用的代码。
+- 独立安装器需要 PowerShell 5.1+ 和 `tar.exe`（Windows 10 1803+）。它的
+  `ge.exe` 就是 pip 生成的启动器，不涉及任何 `.cmd` 包装；同样仅支持
+  `x86_64`。
 
 ## CI/CD
 
 仓库包含：
 
-- `ci.yml`：Linux/macOS/Windows 单元测试、Python 3.11–3.13、lint、构建，以及
-  Linux 真实工具链集成测试、macOS/Windows 平台 smoke test。
-- `release.yml`：推送 `v*` tag 后构建 sdist/wheel、校验 wheel、创建带 SHA-256
-  校验和的 **GitHub Release**；配置 `PYPI_PUBLISH` 仓库变量和
+- `ci.yml`：Linux/macOS/Windows 单元测试、Python 3.11–3.13、lint、构建，
+  Linux 真实工具链集成测试、macOS/Windows 平台 smoke test，以及独立安装器：
+  在三个操作系统上针对刚构建的 wheel 运行，并在一个完全没有 Python 的
+  `debian:bookworm-slim` 容器里针对真实的最新 Release 运行。
+- `release.yml`：推送 `v*` tag 后构建 sdist/wheel、校验 wheel、创建带产物、
+  `install.sh`/`install.ps1` 和 SHA-256 校验和的 **GitHub Release**，针对这个
+  新 Release 对两个安装器做 smoke test；配置 `PYPI_PUBLISH` 仓库变量和
   `PYPI_API_TOKEN` secret 后可发布到 PyPI。
 
 发布（版本号唯一来源是 `src/gcc_env/__init__.py`，由 hatchling 从那里读取）：
@@ -530,7 +598,8 @@ uv run ruff check src tests
 uv run pytest -m integration   # 需要网络，下载数百 MB
 ```
 
-集成测试会在 `~/.ge` 下创建 `ge-it-*` 环境并在结束后删除。`GE_INTEGRATION_ROOT`
+集成测试会在 `~/.ge` 下创建 `ge-it-*` 环境并在结束后删除；它们还会在一个
+临时 `GE_ROOT` 下端到端运行 `install.sh`/`install.ps1`。`GE_INTEGRATION_ROOT`
 只供集成测试使用：为它们指定其他根目录（回退到 `GE_ROOT`），`ge` 本身不会
 读取它。
 
@@ -562,6 +631,8 @@ src/gcc_env/
 ## 限制
 
 - 每个环境拥有完整工具链前缀，这是刻意隔离，不是轻量级多路复用；包缓存共享。
+- `~/.ge/standalone` 下的独立运行时仅供 `ge` 自己使用：`ge create` 仍会把 venv
+  的 CPython 下载到 `~/.ge/python`，因此独立安装会多占一个约 30 MB 的解释器。
 - Python venv 可选（`--no-python`），但 `ge doctor` 的工具检查和 CMake/Ninja
   便利依赖它。
 - 静态 libstdc++ 非常适合可执行程序，但共享库/插件边界可能更适合
