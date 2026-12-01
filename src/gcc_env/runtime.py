@@ -6,17 +6,49 @@ import glob
 import os
 import re
 import tempfile
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .activation import toolchain_env
 from .compiler import build_command
 from .envs import Environment
-from .errors import CommandError
+from .errors import CommandError, EnvError
 from .util import compare_versions, max_version, run_capture, which
 
 _VERSION_NAME_RE = re.compile(r"\b((?:GLIBC|GLIBCXX|CXXABI)_[0-9]+(?:\.[0-9]+)+)\b")
 _ELF_MAGIC = b"\x7fELF"
+
+# A version name must never be the truncated prefix of a longer dotted number
+# (``GLIBCXX_3.4.320`` is not ``GLIBCXX_3.4.32``). A trailing dot that is not
+# followed by a digit, as in prose, is still accepted.
+_NO_TRUNCATION = rb"(?![0-9]|\.[0-9])"
+# Known shapes: GLIBC_2.17, GLIBC_2.2.5, GLIBCXX_3.4.32, CXXABI_1.3.15 (two or
+# three numeric components); anything longer is not a version name at all.
+_VERSION_SHAPE = rb"[0-9]+(?:\.[0-9]+){1,2}"
+
+# Version-like strings anywhere in a file: the heuristic fallback used when
+# readelf is unavailable or the file has no ".gnu.version_r" section.
+_RAW_VERSION_RE = re.compile(
+    rb"(?<![A-Za-z0-9_])((?:GLIBCXX|CXXABI|GLIBC)_" + _VERSION_SHAPE + b")" + _NO_TRUNCATION
+)
+# The version families a libstdc++ exports: GLIBCXX_3.4.x and CXXABI_1.3.x.
+_LIBSTDCXX_VERSION_RE = re.compile(rb"(GLIBCXX_3\.4\.[0-9]+|CXXABI_1\.3\.[0-9]+)" + _NO_TRUNCATION)
+
+# `readelf --version-info` headings name their section in quotes, e.g.
+# "Version needs section '.gnu.version_r' contains 2 entries:". Keying on the
+# section name keeps parsing independent of the heading wording, which readelf
+# translates and renamed ("Version references" -> "Version needs") over time.
+_VERSION_SECTION_RE = re.compile(r"'(\.gnu\.version(?:_[rd])?)'")
+
+_SCAN_CHUNK = 4 * 1024 * 1024
+_SCAN_OVERLAP = 64  # longer than any version name plus the lookahead
+_SCAN_LOOKAHEAD = 2  # bytes _NO_TRUNCATION may inspect past the end of a match
+
+_HEURISTIC_MESSAGE = (
+    "version requirements extracted heuristically from the raw file (readelf "
+    "unavailable or no version-needs section); the real requirement may be lower"
+)
 
 
 @dataclass
@@ -31,6 +63,10 @@ class BinaryInfo:
     glibc: list[str] = field(default_factory=list)
     glibcxx: list[str] = field(default_factory=list)
     cxxabi: list[str] = field(default_factory=list)
+    # Where the version lists come from: "readelf" (parsed from the
+    # .gnu.version_r needs section: exact requirements), "raw-scan" (version-like
+    # strings found anywhere in the file: a heuristic) or "none".
+    version_source: str = "none"
 
     @property
     def max_glibc(self) -> str | None:
@@ -48,6 +84,10 @@ class BinaryInfo:
     def needs_libstdcxx(self) -> bool:
         return any(name.startswith("libstdc++") for name in self.needed)
 
+    @property
+    def versions_are_heuristic(self) -> bool:
+        return self.version_source == "raw-scan"
+
     def as_dict(self) -> dict:
         return {
             "path": str(self.path),
@@ -63,6 +103,7 @@ class BinaryInfo:
             "max_glibc": self.max_glibc,
             "max_glibcxx": self.max_glibcxx,
             "max_cxxabi": self.max_cxxabi,
+            "version_source": self.version_source,
         }
 
 
@@ -100,13 +141,80 @@ def _parse_dynamic(text: str) -> tuple[list[str], list[str], list[str], bool]:
     return needed, rpath, runpath, dynamic
 
 
+def _split_versions(names: Iterable[str]) -> tuple[list[str], list[str], list[str]]:
+    unique = sorted(set(names))
+    glibc = [name for name in unique if name.startswith("GLIBC_")]
+    glibcxx = [name for name in unique if name.startswith("GLIBCXX_")]
+    cxxabi = [name for name in unique if name.startswith("CXXABI_")]
+    return glibc, glibcxx, cxxabi
+
+
+def _parse_version_needs(text: str) -> tuple[list[str], list[str], list[str]] | None:
+    """Extract version *requirements* from `readelf --version-info` output.
+
+    Only the ``.gnu.version_r`` block ("Version needs section") is honoured. The
+    ``.gnu.version_d`` block lists the versions a shared library *exports* and the
+    ``.gnu.version`` symbol table repeats both, so neither may be mistaken for a
+    requirement. Returns ``None`` when the output contains no needs section at
+    all, which tells the caller to fall back to a heuristic scan.
+    """
+    names: set[str] = set()
+    in_needs = False
+    found = False
+    for line in text.splitlines():
+        heading = _VERSION_SECTION_RE.search(line)
+        if heading:
+            in_needs = heading.group(1) == ".gnu.version_r"
+            found = found or in_needs
+            continue
+        if not line.strip():
+            in_needs = False
+            continue
+        if in_needs:
+            names.update(_VERSION_NAME_RE.findall(line))
+    return None if not found else _split_versions(names)
+
+
+def _scan_version_names(path: Path, pattern: re.Pattern[bytes]) -> set[str]:
+    """Collect every version name in *path* that matches *pattern*.
+
+    The file is streamed in chunks so that a 100 MB binary with debug information
+    is never loaded into memory. A match that ends right at a chunk boundary may
+    still continue in the next chunk ("GLIBC_2.2" + ".5"), so such matches are
+    deferred and re-examined together with the next chunk; the overlap kept
+    between chunks is longer than any name, so nothing is ever cut in half.
+    """
+    names: set[str] = set()
+
+    def collect(buffer: bytes, *, final: bool) -> None:
+        limit = len(buffer) if final else len(buffer) - _SCAN_LOOKAHEAD
+        for match in pattern.finditer(buffer):
+            if match.end() <= limit:
+                names.add(match.group(1).decode("ascii", "ignore"))
+
+    try:
+        with path.open("rb") as handle:
+            tail = b""
+            while chunk := handle.read(_SCAN_CHUNK):
+                buffer = tail + chunk
+                collect(buffer, final=False)
+                tail = buffer[-_SCAN_OVERLAP:]
+            collect(tail, final=True)
+    except OSError:
+        pass
+    return names
+
+
+def _raw_scan_versions(path: Path) -> tuple[list[str], list[str], list[str]]:
+    return _split_versions(_scan_version_names(path, _RAW_VERSION_RE))
+
+
 def _read_elf(path: Path, env: Environment) -> BinaryInfo:
     readelf = _tool(env, "readelf")
     needed: list[str] = []
     rpath: list[str] = []
     runpath: list[str] = []
     dynamic = False
-    output = ""
     if readelf:
         try:
             dynamic_text = run_capture([readelf, "-dW", str(path)], timeout=60, check=False)
@@ -138,38 +246,30 @@ def _read_elf(path: Path, env: Environment) -> BinaryInfo:
             except CommandError:
                 pass
 
-    glibc: list[str] = []
-    glibcxx: list[str] = []
-    cxxabi: list[str] = []
+    parsed: tuple[list[str], list[str], list[str]] | None = None
     if readelf:
         try:
             version_text = run_capture(
                 [readelf, "--version-info", "-W", str(path)], timeout=120, check=False
             ).stdout
-            for name in _VERSION_NAME_RE.findall(version_text):
-                if name.startswith("GLIBCXX_"):
-                    glibcxx.append(name)
-                elif name.startswith("CXXABI_"):
-                    cxxabi.append(name)
-                elif name.startswith("GLIBC_"):
-                    glibc.append(name)
+            parsed = _parse_version_needs(version_text or "")
         except CommandError:
-            pass
-    if not (glibc or glibcxx or cxxabi):
-        # Last-resort extraction from the raw file. Version names live in the
-        # .gnu.version_r section as NUL-terminated strings.
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            raw = b""
-        for match in re.finditer(rb"(GLIBCXX|CXXABI|GLIBC)_[0-9]+(?:\.[0-9]+)+", raw):
-            name = match.group(0).decode("ascii", "ignore")
-            if name.startswith("GLIBCXX_"):
-                glibcxx.append(name)
-            elif name.startswith("CXXABI_"):
-                cxxabi.append(name)
-            else:
-                glibc.append(name)
+            parsed = None
+    glibc: list[str] = []
+    glibcxx: list[str] = []
+    cxxabi: list[str] = []
+    version_source = "none"
+    if parsed is not None:
+        # Exact: ".gnu.version_r" lists the versions the binary requires.
+        glibc, glibcxx, cxxabi = parsed
+        version_source = "readelf"
+    else:
+        # Heuristic last resort: version names live in ".gnu.version_r" as
+        # NUL-terminated strings, but so do exported definitions, .comment
+        # entries and debug information, so this is only a hint.
+        glibc, glibcxx, cxxabi = _raw_scan_versions(path)
+        if glibc or glibcxx or cxxabi:
+            version_source = "raw-scan"
 
     return BinaryInfo(
         path=path,
@@ -178,9 +278,10 @@ def _read_elf(path: Path, env: Environment) -> BinaryInfo:
         needed=sorted(set(needed)),
         rpath=sorted(set(rpath)),
         runpath=sorted(set(runpath)),
-        glibc=sorted(set(glibc)),
-        glibcxx=sorted(set(glibcxx)),
-        cxxabi=sorted(set(cxxabi)),
+        glibc=glibc,
+        glibcxx=glibcxx,
+        cxxabi=cxxabi,
+        version_source=version_source,
     )
 
 
@@ -245,9 +346,14 @@ def _read_macho(path: Path) -> BinaryInfo:
 
 def inspect_binary(path: Path, env: Environment) -> BinaryInfo:
     try:
-        header = path.read_bytes()[:8]
+        # Only the magic number is needed here; never load the whole file.
+        with path.open("rb") as handle:
+            header = handle.read(8)
     except OSError as exc:
-        raise CommandError([str(path)], 2, str(exc)) from exc
+        raise EnvError(
+            f"cannot read binary {path}: {exc}",
+            hint="Check that the path points to an existing, readable file.",
+        ) from exc
     if header.startswith(_ELF_MAGIC):
         return _read_elf(path, env)
     if header.startswith(b"MZ"):
@@ -264,12 +370,9 @@ def inspect_binary(path: Path, env: Environment) -> BinaryInfo:
 
 def library_versions(path: Path) -> tuple[set[str], set[str]]:
     """Return (GLIBCXX, CXXABI) version strings exported by a libstdc++."""
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return set(), set()
-    glibcxx = {m.group(0).decode("ascii") for m in re.finditer(rb"GLIBCXX_3\.4\.[0-9]+", raw)}
-    cxxabi = {m.group(0).decode("ascii") for m in re.finditer(rb"CXXABI_1\.3\.[0-9]+", raw)}
+    names = _scan_version_names(path, _LIBSTDCXX_VERSION_RE)
+    glibcxx = {name for name in names if name.startswith("GLIBCXX_")}
+    cxxabi = {name for name in names if name.startswith("CXXABI_")}
     return glibcxx, cxxabi
 
 
@@ -337,6 +440,8 @@ int main() {
 }
 """
 
+_AddCheck = Callable[[str, str, "str | None"], None]
+
 
 def doctor(
     env: Environment,
@@ -345,6 +450,12 @@ def doctor(
     target_glibc: str | None = None,
     runtime: str | None = None,
 ) -> dict:
+    """Compile (or inspect) a probe binary and report portability checks.
+
+    The returned dict is what ``ge doctor --json`` prints: ``checks`` holds the
+    ``{"status", "message", "hint"?}`` entries, ``binary_info`` summarises the
+    :class:`BinaryInfo`, and ``ok`` is False only when a check errored.
+    """
     checks: list[dict] = []
 
     def add(status: str, message: str, hint_text: str | None = None) -> None:
@@ -352,6 +463,18 @@ def doctor(
         if hint_text:
             entry["hint"] = hint_text
         checks.append(entry)
+
+    # Probing the system libstdc++ reads ~2 MB and runs ldconfig; compute it at
+    # most once even though both the libstdc++ check and the report need it.
+    system: dict | None = None
+    system_computed = False
+
+    def system_runtime() -> dict | None:
+        nonlocal system, system_computed
+        if not system_computed:
+            system = system_libstdcxx()
+            system_computed = True
+        return system
 
     add("ok", f"environment {env.name} ({env.config.platform.label})")
     if env.cc.exists():
@@ -381,136 +504,199 @@ def doctor(
             add("error", f"probe compilation failed: {exc}")
             if temp_dir:
                 temp_dir.cleanup()
-            return _finish(env, checks, binary_path=None, info=None, probe_output="")
+            return _finish(
+                env, checks, binary_path=None, info=None, probe_output="", system=system_runtime()
+            )
 
     try:
         info = inspect_binary(binary_path, env)
-    except CommandError as exc:
+    except (CommandError, EnvError) as exc:
         add("error", f"cannot inspect binary: {exc}")
         info = None
     if info is not None:
-        add(
-            "ok",
-            f"binary format: {info.format}; dynamic: {'yes' if info.dynamic else 'no'}",
-        )
-        if info.max_glibc:
-            add("ok", f"maximum GLIBC symbol: {info.max_glibc}")
-        if info.max_glibcxx:
-            add("ok", f"maximum GLIBCXX symbol: {info.max_glibcxx}")
-        if info.max_cxxabi:
-            add("ok", f"maximum CXXABI symbol: {info.max_cxxabi}")
+        _check_binary(env, info, binary_path, target_glibc, add, system_runtime)
+    _check_tooling(env, add)
 
-        target = target_glibc or env.sysroot_version
-        if target:
-            if info.max_glibc and compare_versions(info.max_glibc, target) > 0:
+    if binary_path and not binary:
+        command = [str(binary_path)]
+        try:
+            result = run_capture(command, env=toolchain_env(env), timeout=60)
+            probe_output = (result.stdout or "").strip()
+            add("ok", f"probe runs successfully: {probe_output or '(no output)'}")
+        except CommandError as exc:
+            add("error", f"probe failed to run: {exc}")
+        if temp_dir:
+            temp_dir.cleanup()
+
+    return _finish(
+        env,
+        checks,
+        binary_path=binary_path,
+        info=info,
+        probe_output=probe_output,
+        system=system_runtime(),
+    )
+
+
+def _check_binary(
+    env: Environment,
+    info: BinaryInfo,
+    binary_path: Path,
+    target_glibc: str | None,
+    add: _AddCheck,
+    system_runtime: Callable[[], dict | None],
+) -> None:
+    """Record every check that depends on the inspected binary."""
+    add("ok", f"binary format: {info.format}; dynamic: {'yes' if info.dynamic else 'no'}")
+
+    # Version numbers found by scanning raw bytes are not exact requirements,
+    # so they are reported as warnings rather than as a clean bill of health.
+    heuristic = info.versions_are_heuristic
+    version_status = "warn" if heuristic else "ok"
+    if heuristic:
+        add("warn", _HEURISTIC_MESSAGE)
+    if info.max_glibc:
+        add(version_status, f"maximum GLIBC symbol: {info.max_glibc}")
+    if info.max_glibcxx:
+        add(version_status, f"maximum GLIBCXX symbol: {info.max_glibcxx}")
+    if info.max_cxxabi:
+        add(version_status, f"maximum CXXABI symbol: {info.max_cxxabi}")
+
+    target = target_glibc or env.sysroot_version
+    if target:
+        if info.max_glibc and compare_versions(info.max_glibc, target) > 0:
+            add(
+                "error",
+                f"binary needs GLIBC {info.max_glibc} but target is {target}",
+                "Rebuild with a matching --sysroot (for example 2.17) and avoid "
+                "linking system libraries built for a newer glibc.",
+            )
+        else:
+            add(version_status, f"GLIBC requirements fit the target ({target})")
+
+    platform = env.config.platform
+    if info.needs_libstdcxx:
+        if platform.is_windows:
+            bundled = [
+                name
+                for name in info.needed
+                if name.lower().startswith(("libstdc++", "libgcc_s", "libwinpthread"))
+                and (binary_path.parent / name).is_file()
+            ]
+            if bundled:
                 add(
-                    "error",
-                    f"binary needs GLIBC {info.max_glibc} but target is {target}",
-                    "Rebuild with a matching --sysroot (for example 2.17) and avoid "
-                    "linking system libraries built for a newer glibc.",
+                    "ok",
+                    "MinGW runtime DLLs are present next to the binary: "
+                    + ", ".join(sorted(bundled)),
                 )
             else:
-                add("ok", f"GLIBC requirements fit the target ({target})")
-
-        if info.needs_libstdcxx:
-            if env.config.platform.is_windows:
-                bundled = [
-                    name
-                    for name in info.needed
-                    if name.lower().startswith(("libstdc++", "libgcc_s", "libwinpthread"))
-                    and (binary_path.parent / name).is_file()
-                ]
-                if bundled:
+                add(
+                    "warn",
+                    "binary depends on the MinGW libstdc++/libgcc runtime DLLs",
+                    "Use '--runtime static' or 'ge bundle' to ship the DLLs beside the exe.",
+                )
+        elif platform.is_macos:
+            add(
+                "warn",
+                "binary depends on libstdc++.6.dylib; conda-forge GCC on macOS uses "
+                "libc++ (a system library) by default, so the binary was built against "
+                "a non-default C++ runtime",
+                "Use 'ge bundle' to copy the dylibs and rewrite the install names, or "
+                "rebuild with '--runtime static'.",
+            )
+        else:
+            system = system_runtime()
+            if system is None:
+                add(
+                    "warn",
+                    "binary depends on libstdc++.so.6 and no system libstdc++ was found",
+                    "Use '--runtime static' or 'ge bundle' for portable binaries.",
+                )
+            elif info.max_glibcxx and system.get("max_glibcxx"):
+                if compare_versions(info.max_glibcxx, system["max_glibcxx"]) > 0:
                     add(
-                        "ok",
-                        "MinGW runtime DLLs are present next to the binary: "
-                        + ", ".join(sorted(bundled)),
+                        "error",
+                        f"binary requires {info.max_glibcxx}, but the system "
+                        f"libstdc++ only provides {system['max_glibcxx']} "
+                        f"({system['path']})",
+                        "Rebuild with '--runtime static', bundle the runtime with "
+                        "'ge bundle', or run it with the gcc-env activation active.",
                     )
                 else:
                     add(
-                        "warn",
-                        "binary depends on the MinGW libstdc++/libgcc runtime DLLs",
-                        "Use '--runtime static' or 'ge bundle' to ship the DLLs beside the exe.",
+                        "ok",
+                        f"system libstdc++ provides {system['max_glibcxx']} "
+                        f"(binary needs {info.max_glibcxx})",
                     )
-            elif env.config.platform.is_macos:
+            if (
+                info.max_cxxabi
+                and system
+                and system.get("max_cxxabi")
+                and compare_versions(info.max_cxxabi, system["max_cxxabi"]) > 0
+            ):
+                add(
+                    "error",
+                    f"binary requires {info.max_cxxabi}, but the system "
+                    f"libstdc++ only provides {system['max_cxxabi']}",
+                    "Rebuild with '--runtime static' or use 'ge bundle'.",
+                )
+    else:
+        if platform.is_windows:
+            add(
+                "ok",
+                "no MinGW runtime DLL dependency (static runtime); the PE imports "
+                "only the Windows UCRT",
+            )
+        elif platform.is_macos:
+            # conda-forge's macOS GCC links against the system libc++, so libc++
+            # is never a concern; only the GCC runtime dylibs show whether the
+            # static policy (which injects -static-libgcc on macOS) was honoured.
+            gcc_dylibs = sorted(
+                name for name in info.needed if name.startswith(("libgcc_s", "libgomp"))
+            )
+            if gcc_dylibs:
                 add(
                     "warn",
-                    "binary depends on the GCC libstdc++ dylib",
-                    "Use 'ge bundle' to copy the dylibs and rewrite the install names.",
+                    "no libstdc++.6.dylib dependency (C++ uses the system libc++), but "
+                    "the GCC runtime is linked dynamically: " + ", ".join(gcc_dylibs),
+                    "Use '--runtime static' to link libgcc statically, or 'ge bundle' to "
+                    "ship the dylibs with a relative rpath.",
+                )
+            elif "libc++.1.dylib" in info.needed:
+                add(
+                    "ok",
+                    "no libstdc++.6.dylib dependency (static GCC runtime); C++ code "
+                    "uses the macOS system libc++.1.dylib",
                 )
             else:
-                system = system_libstdcxx()
-                if system is None:
-                    add(
-                        "warn",
-                        "binary depends on libstdc++.so.6 and no system libstdc++ was found",
-                        "Use '--runtime static' or 'ge bundle' for portable binaries.",
-                    )
-                elif info.max_glibcxx and system.get("max_glibcxx"):
-                    if compare_versions(info.max_glibcxx, system["max_glibcxx"]) > 0:
-                        add(
-                            "error",
-                            f"binary requires {info.max_glibcxx}, but the system "
-                            f"libstdc++ only provides {system['max_glibcxx']} "
-                            f"({system['path']})",
-                            "Rebuild with '--runtime static', bundle the runtime with "
-                            "'ge bundle', or run it with the gcc-env activation active.",
-                        )
-                    else:
-                        add(
-                            "ok",
-                            f"system libstdc++ provides {system['max_glibcxx']} "
-                            f"(binary needs {info.max_glibcxx})",
-                        )
-                if (
-                    info.max_cxxabi
-                    and system
-                    and system.get("max_cxxabi")
-                    and compare_versions(info.max_cxxabi, system["max_cxxabi"]) > 0
-                ):
-                    add(
-                        "error",
-                        f"binary requires {info.max_cxxabi}, but the system "
-                        f"libstdc++ only provides {system['max_cxxabi']}",
-                        "Rebuild with '--runtime static' or use 'ge bundle'.",
-                    )
+                add("ok", "no libstdc++.6.dylib or libgcc_s.1.dylib dependency (static runtime)")
         else:
-            if env.config.platform.is_windows:
-                add(
-                    "ok",
-                    "no MinGW runtime DLL dependency (static runtime); the PE imports "
-                    "only the Windows UCRT",
-                )
-            elif env.config.platform.is_macos:
-                add("ok", "no GCC libstdc++ dylib dependency (static runtime)")
-            else:
-                add(
-                    "ok",
-                    "no libstdc++.so.6 dependency (static runtime); portable across "
-                    "systems with a compatible glibc",
-                )
+            add(
+                "ok",
+                "no libstdc++.so.6 dependency (static runtime); portable across "
+                "systems with a compatible glibc",
+            )
 
-        absolute_rpaths = [
-            value
-            for value in [*info.rpath, *info.runpath]
-            if value.startswith(str(env.conda_prefix))
-        ]
-        if absolute_rpaths:
-            if info.needs_libstdcxx:
-                add(
-                    "warn",
-                    "binary contains a development RPATH: "
-                    + ", ".join(sorted(set(absolute_rpaths))),
-                    "Use 'ge bundle' to copy runtime libraries and rewrite the RPATH for shipping.",
-                )
-            else:
-                add(
-                    "ok",
-                    "development RPATH present but harmless with a static runtime",
-                    "Run 'ge bundle' if you want to strip the build-machine path.",
-                )
+    absolute_rpaths = [
+        value for value in [*info.rpath, *info.runpath] if value.startswith(str(env.conda_prefix))
+    ]
+    if absolute_rpaths:
+        if info.needs_libstdcxx:
+            add(
+                "warn",
+                "binary contains a development RPATH: " + ", ".join(sorted(set(absolute_rpaths))),
+                "Use 'ge bundle' to copy runtime libraries and rewrite the RPATH for shipping.",
+            )
+        else:
+            add(
+                "ok",
+                "development RPATH present but harmless with a static runtime",
+                "Run 'ge bundle' if you want to strip the build-machine path.",
+            )
 
-    # Basic environment/tooling checks.
+
+def _check_tooling(env: Environment, add: _AddCheck) -> None:
+    """Basic Python venv / uv tooling checks."""
     if env.python_enabled:
         python = env.python_path
         if python and python.exists():
@@ -527,19 +713,6 @@ def doctor(
             else:
                 add("warn", f"uv tool is not present: {tool}")
 
-    if binary_path and not binary:
-        command = [str(binary_path)]
-        try:
-            result = run_capture(command, env=toolchain_env(env), timeout=60)
-            probe_output = (result.stdout or "").strip()
-            add("ok", f"probe runs successfully: {probe_output or '(no output)'}")
-        except CommandError as exc:
-            add("error", f"probe failed to run: {exc}")
-        if temp_dir:
-            temp_dir.cleanup()
-
-    return _finish(env, checks, binary_path=binary_path, info=info, probe_output=probe_output)
-
 
 def _finish(
     env: Environment,
@@ -548,6 +721,7 @@ def _finish(
     binary_path: Path | None,
     info: BinaryInfo | None,
     probe_output: str,
+    system: dict | None,
 ) -> dict:
     errors = sum(1 for check in checks if check["status"] == "error")
     warnings = sum(1 for check in checks if check["status"] == "warn")
@@ -557,7 +731,8 @@ def _finish(
         "binary": str(binary_path) if binary_path else None,
         "probe_output": probe_output,
         "binary_info": info.as_dict() if info else None,
-        "system_libstdcxx": system_libstdcxx(),
+        "version_source": info.version_source if info else None,
+        "system_libstdcxx": system,
         "checks": checks,
         "errors": errors,
         "warnings": warnings,
