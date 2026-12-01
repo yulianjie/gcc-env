@@ -105,10 +105,20 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # gh-action-pypi-publish uploads every file in packages-dir, so hand it a
+      # directory holding only the wheel and sdist; the release artifact also
+      # carries SHA256SUMS and the installers.
       - uses: actions/download-artifact@v4
         with:
           name: gcc-env-dist
-          path: dist
+          path: release
+      - name: Keep only the distributions (after checking the checksums)
+        run: |
+          cd release
+          sha256sum --check --strict SHA256SUMS
+          mkdir ../dist
+          mv ./*.whl ./*.tar.gz ../dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: dist/
