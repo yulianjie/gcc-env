@@ -203,7 +203,7 @@ def test_download_accepts_archive_matching_pinned_checksum(
 
     url, destination, timeout = fake_download.calls[0]
     assert url == Bootstrap(config).plan("uv").url
-    assert destination == config.downloads_dir / f"uv-{key}{payload_path.suffix}"
+    assert destination == config.downloads_dir / f"uv-{key}{''.join(payload_path.suffixes)}"
     assert timeout == config.download_timeout
     assert config.uv_path.read_bytes() == payload
     assert validations == [[str(config.uv_path), "--version"]]

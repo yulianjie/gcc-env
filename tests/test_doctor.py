@@ -337,9 +337,13 @@ def test_doctor_heuristic_versions_do_not_get_a_clean_target_check(
     assert any("heuristic" in c["message"] and c["status"] == "warn" for c in fits["checks"])
 
     exceeds = runtime.doctor(env, binary=_elf(tmp_path, b"\x00GLIBC_2.99\x00"))
-    error = next(c for c in exceeds["checks"] if "but target is 2.17" in c["message"])
-    assert error["status"] == "error"
-    assert exceeds["ok"] is False
+    # An upper bound from a heuristic scan must not fail ``ge doctor``: a false
+    # positive would break CI, so the mismatch is reported as a warning.
+    warning = next(c for c in exceeds["checks"] if "may need GLIBC_2.99" in c["message"])
+    assert warning["status"] == "warn"
+    assert "readelf" in warning["hint"]
+    assert not any(c["status"] == "error" for c in exceeds["checks"])
+    assert exceeds["ok"] is True
 
 
 def test_doctor_still_emits_json_when_binary_is_missing(

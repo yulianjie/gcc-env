@@ -13,7 +13,6 @@ wheels = [
 
 [[package]]
 name = "gcc-env"
-version = "0.3.1"
 source = { editable = "." }
 
 [package.dev-dependencies]

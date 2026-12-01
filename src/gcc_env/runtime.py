@@ -565,12 +565,22 @@ def _check_binary(
     target = target_glibc or env.sysroot_version
     if target:
         if info.max_glibc and compare_versions(info.max_glibc, target) > 0:
-            add(
-                "error",
-                f"binary needs GLIBC {info.max_glibc} but target is {target}",
-                "Rebuild with a matching --sysroot (for example 2.17) and avoid "
-                "linking system libraries built for a newer glibc.",
-            )
+            if heuristic:
+                # A raw-byte scan only establishes an upper bound, so a
+                # mismatch must not fail ``ge doctor`` (a false positive would
+                # break CI); point the user at readelf for an exact answer.
+                add(
+                    "warn",
+                    f"binary may need {info.max_glibc}; target is {target}",
+                    "Heuristic scan only; install binutils (readelf) for an exact answer.",
+                )
+            else:
+                add(
+                    "error",
+                    f"binary needs {info.max_glibc} but target is {target}",
+                    "Rebuild with a matching --sysroot (for example 2.17) and avoid "
+                    "linking system libraries built for a newer glibc.",
+                )
         else:
             add(version_status, f"GLIBC requirements fit the target ({target})")
 

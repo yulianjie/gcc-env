@@ -299,10 +299,16 @@ def test_pyproject_reads_the_version_from_the_package() -> None:
     )
     lock = ROOT / "uv.lock"
     if lock.is_file():
-        assert re.search(
-            rf'name = "gcc-env"\nversion = "{re.escape(__version__)}"',
-            lock.read_text(encoding="utf-8"),
-        ), "uv.lock disagrees with gcc_env.__version__"
+        # Parse the lock instead of matching text: the layout changes between uv
+        # revisions, and uv omits ``version`` for a dynamic-version root package.
+        lock_data = tomllib.loads(lock.read_text(encoding="utf-8"))
+        locked = [p for p in lock_data.get("package", []) if p.get("name") == "gcc-env"]
+        assert locked, "uv.lock has no entry for gcc-env"
+        # A recorded version (static-version layout) must agree with the package;
+        # with a dynamic version uv deliberately leaves the field out.
+        assert locked[0].get("version") in (None, __version__), (
+            "uv.lock disagrees with gcc_env.__version__"
+        )
 
 
 @BOTH_READMES
