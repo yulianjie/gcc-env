@@ -12,7 +12,7 @@
 # Configuration is by environment variable only (the script is normally piped
 # into iex, so it cannot take arguments); the names match install.sh:
 #
-#   GE_VERSION=latest|0.5.0|v0.5.0       Release to install (default: latest)
+#   GE_VERSION=latest|0.5.1|v0.5.1       Release to install (default: latest)
 #   GE_INSTALL_DIR=%USERPROFILE%\.local\bin   Where ge.exe goes
 #   GE_STANDALONE_DIR=%GE_ROOT%\standalone     Where the runtime lives
 #   GE_WHEEL=.\gcc_env-<version>-py3-none-any.whl   Install this wheel instead of downloading

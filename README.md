@@ -111,7 +111,7 @@ reused, older ones are removed); `ge update` does the same without the script
 takes no arguments (it is piped into `sh`/`iex`), so it is configured through
 environment variables:
 
-- `GE_VERSION` — the release to install: `latest` (default), `0.5.0`, or `v0.5.0`.
+- `GE_VERSION` — the release to install: `latest` (default), `0.5.1`, or `v0.5.1`.
 - `GE_INSTALL_DIR` — where the launcher goes (`~/.local/bin`, or `$XDG_BIN_HOME`).
 - `GE_STANDALONE_DIR` — where the runtime lives (`$GE_ROOT/standalone`).
 - `GE_WHEEL` — install this local wheel instead of downloading one.

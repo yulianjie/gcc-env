@@ -99,7 +99,7 @@ ge setup
 `ge update` 不用脚本也能做到同样的事（见[更新与卸载](#更新与卸载)）。
 安装器不接受参数（它被管道送入 `sh`/`iex`），因此通过环境变量配置：
 
-- `GE_VERSION` — 要安装的发行版：`latest`（默认）、`0.5.0` 或 `v0.5.0`。
+- `GE_VERSION` — 要安装的发行版：`latest`（默认）、`0.5.1` 或 `v0.5.1`。
 - `GE_INSTALL_DIR` — 启动器的位置（`~/.local/bin`，或 `$XDG_BIN_HOME`）。
 - `GE_STANDALONE_DIR` — 运行时的位置（`$GE_ROOT/standalone`）。
 - `GE_WHEEL` — 安装这个本地 wheel，而不是下载。
