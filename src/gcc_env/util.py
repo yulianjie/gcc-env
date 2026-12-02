@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -377,7 +378,8 @@ def _check_symlink_target(
     ``b -> /etc`` cannot smuggle an escape past the check on ``b``.
     """
     target = _link_target(member)
-    if not target or os.path.isabs(target) or target.startswith(("/", "\\")):
+    # A Windows drive or UNC path is absolute wherever the archive is extracted.
+    if not target or os.path.isabs(target) or ntpath.isabs(target):
         raise DownloadError(
             f"unsafe link in archive {archive.name}: {member.name} -> {target}",
             hint="Refusing to extract a link whose target is absolute.",

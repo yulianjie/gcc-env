@@ -107,10 +107,18 @@ def isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(selfmanage, "_is_windows", lambda: False)
 
 
+FAKE_POWERSHELL = Path("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+
+
 @pytest.fixture
 def windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Switch on the Windows-only branches without being on Windows."""
+    """Switch on the Windows-only branches without being on Windows.
+
+    The deletion helper is pointed at a fake powershell.exe so scheduling
+    succeeds on any host (the Popen stand-in records it instead of running).
+    """
     monkeypatch.setattr(selfmanage, "_is_windows", lambda: True)
+    monkeypatch.setattr(selfmanage, "_powershell", lambda: FAKE_POWERSHELL)
 
 
 class Recorder:
@@ -803,13 +811,15 @@ def test_purge_of_an_empty_root_removes_it(config: Config, no_profiles) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_scheduler_hands_locked_paths_to_a_detached_powershell(spawned: list[dict]) -> None:
+def test_scheduler_hands_locked_paths_to_a_detached_powershell(
+    windows, spawned: list[dict]
+) -> None:
     target = Path("C:/Users/me/.ge/standalone")
     root = Path("C:/Users/me/.ge")
     assert selfmanage._schedule_removal([target], [root])
     (call,) = spawned
     command = call["command"]
-    assert command[0].name.lower() == "powershell.exe"
+    assert command[0] == FAKE_POWERSHELL
     # No -WindowStyle / DETACHED_PROCESS: PowerShell 5.1 exits at once without
     # a console to attach to (verified against the real thing).
     assert command[1:4] == ["-NoProfile", "-NonInteractive", "-EncodedCommand"]

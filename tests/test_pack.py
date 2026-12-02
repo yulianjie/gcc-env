@@ -586,7 +586,8 @@ def test_bootstrap_plan_ignores_overrides_for_another_platform(
     plan = boot.plan("uv", foreign)
     assert plan.url == _default_url("uv", foreign, _PINNED["uv"]["version"])
     assert plan.sha256 == _PINNED["uv"]["sha256"][foreign.uv_target]
-    assert plan.archive.name == f"uv-{foreign.uv_target}.tar.gz"
+    suffix = ".zip" if foreign.is_windows else ".tar.gz"
+    assert plan.archive.name == f"uv-{foreign.uv_target}{suffix}"
     assert (
         boot.plan("micromamba", foreign).sha256
         == _PINNED["micromamba"]["sha256"][foreign.conda_subdir]
@@ -835,10 +836,11 @@ def test_pack_resolves_a_foreign_platform_without_installing_anything(
     )
 
     assert result == output and output.is_file()
-    # a dry run for the target platform with that platform's compiler specs
+    # a dry run for the target platform with that platform's compiler specs;
+    # packing for the host platform passes no platform to micromamba at all.
     specs = ["gcc_linux-64=14.3.0", "gxx_linux-64=14.3.0", "sysroot_linux-64=2.17", "patchelf"]
     ((_prefix, solved, solved_for),) = conda.solves
-    assert (solved, solved_for) == (specs, LINUX)
+    assert (solved, solved_for) == (specs, None if current == LINUX else LINUX)
     assert conda.installs == []
     assert list(config.envs_dir.iterdir()) == []
     assert not (config.cache_dir / f"pack-{os.getpid()}").exists()
