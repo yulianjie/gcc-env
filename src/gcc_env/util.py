@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -244,6 +245,15 @@ def write_json(path: Path, value: dict) -> None:
     write_text(path, json.dumps(value, indent=2, sort_keys=False) + "\n")
 
 
+def sha256_file(path: Path) -> str:
+    """The SHA-256 digest of *path*, read in chunks so large archives fit."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _chmod_writable(target: str | os.PathLike[str]) -> None:
     """Grant the owner write permission on *target*, keeping its other bits."""
     try:
@@ -352,18 +362,67 @@ def _unsupported_member_error(archive: Path, name: str) -> DownloadError:
     )
 
 
+def _link_target(member: tarfile.TarInfo) -> str:
+    return "" if member.linkname is None else str(member.linkname)
+
+
+def _check_symlink_target(
+    root: Path, destination: Path, member: tarfile.TarInfo, archive: Path
+) -> None:
+    """Refuse a symlink whose target is absolute or escapes *destination*.
+
+    The target is resolved relative to the link's own directory, following
+    links that earlier members already created, so ``a -> b`` followed by
+    ``b -> /etc`` cannot smuggle an escape past the check on ``b``.
+    """
+    target = _link_target(member)
+    if not target or os.path.isabs(target) or target.startswith(("/", "\\")):
+        raise DownloadError(
+            f"unsafe link in archive {archive.name}: {member.name} -> {target}",
+            hint="Refusing to extract a link whose target is absolute.",
+        )
+    link_dir = (destination / member.name).parent
+    try:
+        resolved = (link_dir / target).resolve()
+    except (OSError, ValueError) as exc:
+        raise DownloadError(f"unsafe link in archive {archive.name}: {member.name}") from exc
+    if not resolved.is_relative_to(root):
+        raise DownloadError(
+            f"unsafe link in archive {archive.name}: {member.name} -> {target}",
+            hint="Refusing to extract a link that points outside the destination.",
+        )
+
+
 def _extract_members_manually(
     tar: tarfile.TarFile,
     members: Sequence[tarfile.TarInfo],
     destination: Path,
     root: Path,
     archive: Path,
+    *,
+    allow_links: bool = False,
 ) -> None:
     """Fallback for Pythons without ``tarfile.data_filter``: copy files by hand."""
     for member in members:
         target = _check_member_path(root, destination, member.name, archive)
         if member.isdir():
             target.mkdir(parents=True, exist_ok=True)
+            continue
+        if allow_links and member.issym():
+            _check_symlink_target(root, destination, member, archive)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            os.symlink(_link_target(member), target)
+            continue
+        if allow_links and member.islnk():
+            source = _check_member_path(root, destination, _link_target(member), archive)
+            if not source.is_file():
+                raise _corrupt_archive_error(archive, f"bad hard link {member.name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target.unlink()
+            os.link(source, target)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         # Re-validate right before writing: a symlink planted at the member's
@@ -378,30 +437,39 @@ def _extract_members_manually(
             os.chmod(target, member.mode & 0o777)
 
 
-def safe_extract_tar(archive: Path, destination: Path) -> None:
+def safe_extract_tar(archive: Path, destination: Path, *, allow_links: bool = False) -> None:
     """Extract *archive* under *destination*, refusing anything that could escape.
 
     Every member is validated *before* anything is written: names must resolve
-    inside *destination*, and only regular files and directories are accepted
-    (symlinks, hard links, devices and FIFOs raise :class:`DownloadError`).
-    Extraction then goes through Python's ``data`` filter when available, or a
-    hand-written loop on older interpreters.
+    inside *destination*, and only regular files and directories are accepted;
+    symlinks and hard links are refused unless ``allow_links`` is set, in which
+    case their targets must be relative and stay inside *destination* too
+    (devices and FIFOs are always refused).  Extraction then goes through
+    Python's ``data`` filter when available, or a hand-written loop on older
+    interpreters.
     """
     destination.mkdir(parents=True, exist_ok=True)
     root = destination.resolve()
     with safe_open_tar(archive) as tar:
         members = tar.getmembers()
         for member in members:
-            if not (member.isfile() or member.isdir()):
+            allowed = member.isfile() or member.isdir()
+            if allow_links:
+                allowed = allowed or member.issym() or member.islnk()
+            if not allowed:
                 raise _unsupported_member_error(archive, member.name)
             _check_member_path(root, destination, member.name, archive)
+            if allow_links and member.issym():
+                _check_symlink_target(root, destination, member, archive)
         if getattr(tarfile, "data_filter", None) is not None:
             try:
                 tar.extractall(destination, members=members, filter="data")
             except tarfile.TarError as exc:
                 raise DownloadError(f"unsafe member in archive {archive.name}: {exc}") from exc
         else:
-            _extract_members_manually(tar, members, destination, root, archive)
+            _extract_members_manually(
+                tar, members, destination, root, archive, allow_links=allow_links
+            )
 
 
 def safe_extract_zip(archive: Path, destination: Path) -> None:

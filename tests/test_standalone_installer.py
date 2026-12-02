@@ -40,8 +40,9 @@ _PS1_VERSION = {
     "tag": re.compile(r"^\$PythonTag = '(\d+)'$", re.M),
     "version": re.compile(r"^\$PythonVersion = '(\d+\.\d+\.\d+)'$", re.M),
 }
-# The five platforms platforms.py knows how to name: system and uv target.
-_PLATFORM_ROW = re.compile(r'Platform\("(\w+)", machine, "[^"]+", "([^"]+)", "[^"]*"\)')
+# The five platforms platforms.py knows how to name (_SUBDIRS rows):
+# "<subdir>": (system, machine, uv target, exe suffix).
+_PLATFORM_ROW = re.compile(r'"[\w-]+": \("(\w+)", "\w+", "([^"]+)", "[^"]*"\)')
 _GE_NAME = re.compile(r"\bGE_[A-Z0-9_]+\b")
 
 # Every knob the installers read.  The scripts must agree with each other and

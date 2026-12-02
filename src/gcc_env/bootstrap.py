@@ -11,7 +11,6 @@ and ``GE_CA_BUNDLE``), so a mirror behind a self-signed certificate works too.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import shutil
@@ -31,6 +30,7 @@ from .util import (
     run_capture,
     safe_extract_tar,
     safe_extract_zip,
+    sha256_file,
     success,
     warn,
     write_text,
@@ -134,11 +134,7 @@ def _default_url(tool: str, platform: Platform, version: str) -> str:
 
 
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return sha256_file(path)
 
 
 def _remove_quietly(path: Path) -> None:
@@ -193,6 +189,13 @@ class Bootstrap:
 
     def micromamba(self, *, install: bool = True) -> Path:
         return self._locate("micromamba", install=install)
+
+    def locate(self, tool: str) -> Path | None:
+        """A runnable *tool* without downloading anything, or None when absent."""
+        try:
+            return self._locate(tool, install=False)
+        except DownloadError:
+            return None
 
     def ensure(self) -> tuple[Path, Path]:
         self.config.ensure_layout()
@@ -276,8 +279,13 @@ class Bootstrap:
         return True
 
     # -- downloads ----------------------------------------------------
-    def plan(self, tool: str) -> DownloadPlan:
+    def plan(self, tool: str, platform: Platform | None = None) -> DownloadPlan:
         """Resolve URL, archive path and expected SHA-256 for *tool*.
+
+        *platform* defaults to this machine.  ``ge pack --platform`` asks for
+        another one, which always means the pinned release: the ``GE_*_URL`` /
+        ``GE_*_VERSION`` / ``GE_*_SHA256`` overrides describe an archive for
+        *this* machine and must not be applied to a different one.
 
         Raises DownloadError *before* any network access when an override lacks
         its checksum or the URL is not HTTPS.
@@ -286,16 +294,23 @@ class Bootstrap:
             raise ValueError(f"unknown bootstrap tool {tool!r}")
         prefix = f"GE_{tool.upper()}_"
         pinned_version = _pinned_version(tool)
-        version = _env(prefix + "VERSION") or pinned_version
-        url = _env(prefix + "URL") or _default_url(tool, self.platform, version)
-        overridden = url != _default_url(tool, self.platform, pinned_version)
-        expected = self._expected_sha256(tool, prefix, overridden, url, version)
+        foreign = platform is not None and platform != self.platform
+        platform = platform or self.platform
+        if foreign:
+            version = pinned_version
+            url = _default_url(tool, platform, version)
+            expected = _pinned_sha256(tool, platform)
+        else:
+            version = _env(prefix + "VERSION") or pinned_version
+            url = _env(prefix + "URL") or _default_url(tool, platform, version)
+            overridden = url != _default_url(tool, platform, pinned_version)
+            expected = self._expected_sha256(tool, prefix, overridden, url, version)
         self._check_scheme(url, tool)
         if tool == "uv":
             suffix = ".zip" if url.endswith(".zip") else ".tar.gz"
-            name = f"uv-{self.platform.uv_target}{suffix}"
+            name = f"uv-{platform.uv_target}{suffix}"
         else:
-            name = f"micromamba-{self.platform.conda_subdir}.tar.bz2"
+            name = f"micromamba-{platform.conda_subdir}.tar.bz2"
         return DownloadPlan(tool, version, url, self.config.downloads_dir / name, expected)
 
     def _expected_sha256(
@@ -335,20 +350,22 @@ class Bootstrap:
             "on an isolated network.",
         )
 
-    def _verify_checksum(self, plan: DownloadPlan) -> None:
+    def _verify_checksum(self, plan: DownloadPlan, archive: Path | None = None) -> None:
+        archive = archive or plan.archive
         if plan.sha256 is None:
             key = _platform_key(plan.tool, self.platform)
             warn(f"no pinned checksum for {plan.tool} on {key}; relying on TLS only")
             return
-        actual = _file_sha256(plan.archive)
+        actual = _file_sha256(archive)
         if actual == plan.sha256:
             return
-        _remove_quietly(plan.archive)
-        _remove_quietly(plan.archive.with_name(plan.archive.name + ".part"))
+        if archive == plan.archive:
+            _remove_quietly(archive)
+            _remove_quietly(archive.with_name(archive.name + ".part"))
         raise DownloadError(
-            f"checksum mismatch for {plan.archive.name}: expected {plan.sha256}, got {actual}",
+            f"checksum mismatch for {archive.name}: expected {plan.sha256}, got {actual}",
             hint=f"The {plan.tool} {plan.version} download from {plan.url} is corrupt or was "
-            f"tampered with and has been deleted. Retry, or pin a different archive with "
+            f"tampered with. Retry, or pin a different archive with "
             f"GE_{plan.tool.upper()}_SHA256=<sha256>.",
         )
 
@@ -368,33 +385,53 @@ class Bootstrap:
         finally:
             _remove_quietly(temp)  # no-op once os.replace() succeeded
 
-    def _fetch_and_install(self, tool: str) -> Path:
-        plan = self.plan(tool)
-        info(f"downloading {tool} {plan.version} for {self.platform.label}...")
+    def download(self, plan: DownloadPlan, destination: Path | None = None) -> Path:
+        """Fetch the archive *plan* describes, verify it, and return its path.
+
+        *destination* overrides the cached location under ``cache/downloads``
+        (``ge pack`` fetches into its staging directory instead).
+        """
+        archive = destination or plan.archive
+        info(f"downloading {plan.tool} {plan.version} for {self.platform.label}...")
         download(
             plan.url,
-            plan.archive,
-            label=tool,
+            archive,
+            label=plan.tool,
             timeout=self.config.download_timeout,
             ssl_verify=self.config.ssl_verify,
             ca_bundle=self.config.ca_bundle,
         )
-        self._verify_checksum(plan)
-        destination = self._binary_path(tool)
-        with tempfile.TemporaryDirectory(dir=self.config.downloads_dir) as temp:
-            source = self._extract(plan, Path(temp))
-            self._install_binary(source, destination)
-        return self._finish(tool, destination)
+        self._verify_checksum(plan, archive)
+        return archive
 
-    def _extract(self, plan: DownloadPlan, temp_path: Path) -> Path:
-        if plan.archive.name.endswith(".zip"):
-            safe_extract_zip(plan.archive, temp_path)
+    def install_archive(self, plan: DownloadPlan, archive: Path) -> Path:
+        """Install *tool* from an already downloaded *archive*.
+
+        The archive is verified against *plan* first, so a bundle produced by
+        ``ge pack`` on another machine installs exactly like a fresh download.
+        """
+        self._verify_checksum(plan, archive)
+        destination = self._binary_path(plan.tool)
+        with tempfile.TemporaryDirectory(dir=self.config.downloads_dir) as temp:
+            source = self._extract(plan, Path(temp), archive)
+            self._install_binary(source, destination)
+        return self._finish(plan.tool, destination)
+
+    def _fetch_and_install(self, tool: str) -> Path:
+        plan = self.plan(tool)
+        archive = self.download(plan)
+        return self.install_archive(plan, archive)
+
+    def _extract(self, plan: DownloadPlan, temp_path: Path, archive: Path | None = None) -> Path:
+        archive = archive or plan.archive
+        if archive.name.endswith(".zip"):
+            safe_extract_zip(archive, temp_path)
         else:
-            safe_extract_tar(plan.archive, temp_path)
+            safe_extract_tar(archive, temp_path)
         names = {f"{plan.tool}{self.platform.exe}"}
         matches = find_named_files(temp_path, names)
         if not matches:
-            raise DownloadError(f"could not find the {plan.tool} binary in {plan.archive.name}")
+            raise DownloadError(f"could not find the {plan.tool} binary in {archive.name}")
         # conda packages may nest a second copy deeper inside; prefer the shallowest.
         return sorted(matches, key=lambda p: len(p.parts))[0]
 

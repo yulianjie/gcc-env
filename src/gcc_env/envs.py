@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .bootstrap import Bootstrap
 from .compiler import Toolchain, compiler_specs, default_env_name, discover_toolchain
@@ -16,8 +17,22 @@ from .conda import Conda
 from .config import Config
 from .errors import CommandError, EnvError, GeError, UsageError
 from .platforms import Platform
-from .util import FileLock, info, read_json, rmtree, step, success, warn, write_json
+from .util import (
+    FileLock,
+    info,
+    read_json,
+    rmtree,
+    safe_extract_tar,
+    safe_extract_zip,
+    step,
+    success,
+    warn,
+    write_json,
+)
 from .uvtools import Uv
+
+if TYPE_CHECKING:  # pack imports this module; the types are only annotations here
+    from .pack import Bundle, PythonBundle
 
 CURRENT_SCHEMA = 1
 """Metadata schema version written to env.json and understood by this ge."""
@@ -68,6 +83,22 @@ def normalize_gcc_spec(value: str) -> str:
             hint="Examples: 13, 13.3, 13.3.0, latest.",
         )
     return spec
+
+
+def normalize_sysroot(value: str | None, platform: Platform) -> str | None:
+    """Validate a sysroot request for *platform*: None off Linux, ``2.17``-style on Linux."""
+    if not platform.is_linux:
+        if value not in (None, "", "none"):
+            raise UsageError(
+                "the --sysroot option only applies to Linux",
+                hint="macOS and Windows use their native SDK / MinGW sysroot.",
+            )
+        return None
+    if value in (None, "", "none"):
+        return None
+    if not _SYSROOT_RE.match(str(value)):
+        raise UsageError(f"invalid glibc/sysroot version: {value!r}")
+    return str(value)
 
 
 @dataclass
@@ -604,18 +635,7 @@ class EnvManager:
         tools_value = tuple(tools) if tools is not None else self.config.defaults.tools
 
         sysroot_value = self.config.defaults.sysroot if sysroot is ... else sysroot
-        if self.config.platform.is_linux:
-            if sysroot_value in (None, "", "none"):
-                sysroot_value = None
-            elif not _SYSROOT_RE.match(str(sysroot_value)):
-                raise UsageError(f"invalid glibc/sysroot version: {sysroot_value!r}")
-        else:
-            if sysroot_value not in (None, "", "none"):
-                raise UsageError(
-                    "the --sysroot option only applies to Linux",
-                    hint="macOS and Windows use their native SDK / MinGW sysroot.",
-                )
-            sysroot_value = None
+        sysroot_value = normalize_sysroot(sysroot_value, self.config.platform)
 
         return _CreateOptions(
             name=env_name,
@@ -631,6 +651,43 @@ class EnvManager:
 
     def _build(self, env_root: Path, options: _CreateOptions) -> Environment:
         """Create ``env_root``; transactional when ``options.force`` is set."""
+        txn = self._transaction(env_root, options)
+
+        try:
+            # Phase 1: the slow, failure-prone steps, still outside env_root.
+            conda = self._install_conda(txn.build_root / "conda", options.gcc, options.sysroot)
+            toolchain = self._discover(txn.build_root / "conda")
+            packages = conda.package_versions(txn.build_root / "conda")
+            explicit = self._explicit(conda, txn.build_root / "conda")
+
+            # Switch point: from here on the new environment owns env_root.
+            txn.switch()
+
+            # Phase 2: everything with absolute paths baked in is built in place.
+            python_info = (
+                self._install_python(env_root, options.python, options.tools)
+                if options.with_python
+                else {"enabled": False}
+            )
+            env = self._write_meta(
+                env_root, txn.build_root, options, toolchain, packages, python_info, explicit
+            )
+            env.ensure_shims()
+        except BaseException:
+            txn.rollback()
+            raise
+
+        txn.commit()
+        self._report(env, options, toolchain, python_info)
+        return env
+
+    def _transaction(self, env_root: Path, options: _CreateOptions) -> _Rebuild:
+        """Refuse an existing environment without ``force`` and open the build directory.
+
+        Shared by ``create`` and ``import``: with ``force`` the previous
+        environment is parked and restored if the build fails
+        (see :class:`_Rebuild`).
+        """
         envs_dir = self.config.envs_dir
         envs_dir.mkdir(parents=True, exist_ok=True)
         if _is_dangling_link(env_root):
@@ -664,25 +721,71 @@ class EnvManager:
                 f"could not create directory {txn.build_root}: {exc}",
                 hint="Check the permissions of the environments directory.",
             ) from exc
+        return txn
 
+    def install_bundle(
+        self,
+        name: str,
+        bundle_dir: Path,
+        bundle: Bundle,
+        *,
+        with_python: bool = True,
+        use: bool = False,
+        force: bool = False,
+    ) -> Environment:
+        """Create ``name`` from a verified ``ge pack`` bundle, offline.
+
+        *bundle_dir* holds the extracted ``pkgs/``, ``python/`` and ``wheels/``
+        directories and *bundle* the parsed manifest (see :mod:`gcc_env.pack`).
+        The conda prefix is installed with ``micromamba create --offline`` from
+        the packaged archives, then discovered and recorded exactly like a
+        created environment; the venv is built from the bundled interpreter
+        and wheels without touching the network.
+        """
+        env_name = validate_env_name(name)
+        options = _CreateOptions(
+            name=env_name,
+            gcc=normalize_gcc_spec(bundle.gcc),
+            sysroot=normalize_sysroot(bundle.sysroot, self.config.platform),
+            python=bundle.python.version or self.config.defaults.python,
+            tools=tuple(bundle.python.tools),
+            runtime=bundle.runtime,
+            with_python=with_python,
+            use=use,
+            force=force,
+        )
+        self.config.ensure_layout()
+        env_root = self.config.env_dir(env_name)
+        with FileLock(self.config.lock_path):
+            return self._build_from_bundle(env_root, options, bundle, bundle_dir)
+
+    def _build_from_bundle(
+        self, env_root: Path, options: _CreateOptions, bundle: Bundle, bundle_dir: Path
+    ) -> Environment:
+        """The import counterpart of :meth:`_build`, with the same transaction."""
+        txn = self._transaction(env_root, options)
         try:
-            # Phase 1: the slow, failure-prone steps, still outside env_root.
-            conda = self._install_conda(txn.build_root / "conda", options.gcc, options.sysroot)
+            conda = self.conda_factory(self.config, self.bootstrap.micromamba())
+            conda.install_files(
+                txn.build_root / "conda",
+                [(bundle_dir / "pkgs" / package.fn, package.sha256) for package in bundle.packages],
+            )
             toolchain = self._discover(txn.build_root / "conda")
             packages = conda.package_versions(txn.build_root / "conda")
-            explicit = self._explicit(conda, txn.build_root / "conda")
-
-            # Switch point: from here on the new environment owns env_root.
             txn.switch()
-
-            # Phase 2: everything with absolute paths baked in is built in place.
             python_info = (
-                self._install_python(env_root, options.python, options.tools)
-                if options.with_python
+                self._install_python_offline(env_root, bundle_dir, bundle.python)
+                if options.with_python and bundle.python.enabled
                 else {"enabled": False}
             )
             env = self._write_meta(
-                env_root, txn.build_root, options, toolchain, packages, python_info, explicit
+                env_root,
+                txn.build_root,
+                options,
+                toolchain,
+                packages,
+                python_info,
+                [package.explicit for package in bundle.packages],
             )
             env.ensure_shims()
         except BaseException:
@@ -690,8 +793,39 @@ class EnvManager:
             raise
 
         txn.commit()
-        self._report(env, options, toolchain, python_info)
+        self._report(env, options, toolchain, python_info, verb="imported")
         return env
+
+    def _install_python_offline(self, root: Path, bundle_dir: Path, python: PythonBundle) -> dict:
+        """Unpack the bundled interpreter under ``root/python`` and build the venv from it."""
+        if python.interpreter is None:
+            raise EnvError("the bundle enables Python but carries no interpreter")
+        uv = self.uv_factory(self.config, self.bootstrap.uv())
+        archive = bundle_dir / "python" / python.interpreter.fn
+        step("unpacking the bundled Python interpreter")
+        if archive.name.lower().endswith(".zip"):
+            safe_extract_zip(archive, root)
+        else:
+            # python-build-standalone archives contain relative symlinks
+            # (bin/python -> python3.12); links staying inside the tree are fine.
+            safe_extract_tar(archive, root, allow_links=True)
+        interpreter = Uv.interpreter(root / "python")
+        if not interpreter.exists():
+            raise EnvError(
+                f"no interpreter found in {archive.name}",
+                hint="Pack the bundle again; the interpreter archive is incomplete.",
+            )
+        venv = root / "venv"
+        uv.venv(venv, interpreter, seed=False)
+        uv.pip_install_offline(venv, bundle_dir / "wheels", list(python.tools))
+        return {
+            "enabled": True,
+            "requested": python.version,
+            "version": uv.python_version(uv.python(venv)),
+            "venv": "venv",
+            "tools": list(python.tools),
+            "uv": uv.version(),
+        }
 
     def _install_conda(self, prefix: Path, gcc: str, sysroot: str | None) -> Conda:
         micromamba = self.bootstrap.micromamba()
@@ -791,11 +925,13 @@ class EnvManager:
         options: _CreateOptions,
         toolchain: Toolchain,
         python_info: dict,
+        *,
+        verb: str = "created",
     ) -> None:
         if options.use:
             self.config.current_path.write_text(env.name + "\n", encoding="utf-8")
         success(
-            f"created {env.name}: {toolchain.describe()}"
+            f"{verb} {env.name}: {toolchain.describe()}"
             + (f", Python {python_info.get('version')}" if options.with_python else "")
         )
         if not options.use:

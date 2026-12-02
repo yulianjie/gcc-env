@@ -21,6 +21,8 @@ from .compiler import build_command
 from .config import Config
 from .envs import Environment, EnvManager, validate_env_name
 from .errors import GeError, UsageError
+from .pack import import_bundle, pack
+from .platforms import KNOWN_SUBDIRS
 from .runtime import doctor as run_doctor
 from .shellinit import install_all as install_shell_hook
 from .shellinit import render as render_shell_hook
@@ -69,6 +71,8 @@ examples:
   eval "$(ge activate gcc13)"      fallback without the shell hook
   ge doctor                        check libstdc++/glibc portability
   ge bundle ./app --dest ./dist   copy runtime libraries for shipping
+  ge pack --platform linux-64     download a Linux toolchain archive for offline use
+  ge import gcc-14-linux-64.tar.gz  install such an archive without network access
 
 Run 'ge <command> --help' for command-specific help.
 """
@@ -262,6 +266,82 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", type=Path)
     p.add_argument("--print", dest="print_only", action="store_true")
     p.add_argument("--runtime", choices=["static", "shared", "bundle"])
+
+    p = sub.add_parser(
+        "pack",
+        help="download a toolchain into one archive for offline import (ge import)",
+        description=(
+            "Resolve and download every conda package of a toolchain -- for this "
+            "machine or, with --platform, for another one -- together with the "
+            "Python interpreter, the tool wheels and the micromamba/uv engines, "
+            "into a single archive that 'ge import' installs without network "
+            "access. Nothing is installed or extracted on this machine. With "
+            "NAME, an installed environment is packed from its own lock."
+        ),
+    )
+    p.add_argument(
+        "env",
+        nargs="?",
+        metavar="NAME",
+        help="installed environment to pack as-is (default: resolve a new one from --gcc)",
+    )
+    p.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help="archive to write (default: ./<name>-<platform>.tar.gz; .zip selects zip)",
+    )
+    p.add_argument(
+        "--platform",
+        help="target conda subdir: " + ", ".join(KNOWN_SUBDIRS) + " (default: this machine)",
+    )
+    p.add_argument(
+        "--name", help="environment name recorded in the bundle (default: gcc-<version>)"
+    )
+    p.add_argument("--gcc", help="GCC version for a new environment: 14, 14.3, 14.3.0, or latest")
+    p.add_argument("--sysroot", help="Linux sysroot/glibc target, e.g. 2.17 (default 2.17)")
+    p.add_argument("--python", help="Python version to bundle (default from config)")
+    p.add_argument(
+        "--no-python",
+        action="store_true",
+        help="do not bundle a Python interpreter or tool wheels",
+    )
+    p.add_argument(
+        "--tools", help="comma-separated tools whose wheels are bundled (default: cmake,ninja)"
+    )
+    p.add_argument("--runtime", choices=["static", "shared", "bundle"])
+    p.add_argument(
+        "--no-engines",
+        action="store_true",
+        help="do not bundle the micromamba and uv archives for the target platform",
+    )
+    p.add_argument("--force", action="store_true", help="overwrite an existing output archive")
+
+    p = sub.add_parser(
+        "import",
+        aliases=["unpack"],
+        help="install an environment from a 'ge pack' archive without network access",
+        description=(
+            "Verify a bundle written by 'ge pack', install the micromamba and uv "
+            "it carries when this machine has neither, build the conda prefix "
+            "offline from the packaged archives and create the Python venv from "
+            "the bundled interpreter and wheels. The bundle's platform must "
+            "match this machine."
+        ),
+    )
+    p.add_argument(
+        "archive", type=Path, help="archive written by 'ge pack' (or an extracted bundle directory)"
+    )
+    p.add_argument("--name", help="install under this name instead of the bundle's")
+    p.add_argument(
+        "--no-python",
+        action="store_true",
+        help="skip the Python venv even if the bundle carries one",
+    )
+    p.add_argument("--use", action="store_true", help="make the imported environment current")
+    p.add_argument(
+        "--force", action="store_true", help="replace an existing environment of that name"
+    )
 
     p = sub.add_parser("config", help="show effective configuration")
     p.add_argument("--json", action="store_true")
@@ -831,6 +911,43 @@ def cmd_toolchain(args, config: Config, manager: EnvManager) -> int:
     return 0
 
 
+def cmd_pack(args, config: Config, manager: EnvManager) -> int:
+    destination = pack(
+        config,
+        manager,
+        name=args.env,
+        output=args.output,
+        platform=args.platform,
+        bundle_name=args.name,
+        gcc=args.gcc,
+        sysroot=args.sysroot if args.sysroot is not None else ...,
+        python=args.python,
+        tools=_parse_tools(args.tools),
+        runtime=args.runtime,
+        with_python=not args.no_python,
+        with_engines=not args.no_engines,
+        force=args.force,
+    )
+    if not sys.stdout.isatty():
+        print(destination)
+    return 0
+
+
+def cmd_import(args, config: Config, manager: EnvManager) -> int:
+    env = import_bundle(
+        config,
+        manager,
+        args.archive,
+        name=args.name,
+        with_python=not args.no_python,
+        use=args.use,
+        force=args.force,
+    )
+    if not sys.stdout.isatty():
+        print(env.name)
+    return 0
+
+
 def _short_sha256(value: str | None) -> str:
     return value[:12] if value else "unpinned"
 
@@ -1152,6 +1269,9 @@ def main(argv: list[str] | None = None) -> int:
         "doctor": cmd_doctor,
         "bundle": cmd_bundle,
         "toolchain": cmd_toolchain,
+        "pack": cmd_pack,
+        "import": cmd_import,
+        "unpack": cmd_import,
         "config": cmd_config,
         "version": cmd_version,
     }

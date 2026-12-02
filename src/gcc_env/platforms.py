@@ -52,19 +52,43 @@ def _normalize_machine(machine: str) -> str:
     )
 
 
+# Every conda subdir ge can target, keyed to the (system, machine, uv target,
+# exe suffix) that describes it.  ``current_platform`` resolves the running
+# machine into one of these; ``platform_from_subdir`` resolves a name such as
+# ``linux-64`` given on the command line (``ge pack --platform``).
+_SUBDIRS: dict[str, tuple[str, str, str, str]] = {
+    "linux-64": ("linux", "x86_64", "x86_64-unknown-linux-gnu", ""),
+    "linux-aarch64": ("linux", "aarch64", "aarch64-unknown-linux-gnu", ""),
+    "osx-64": ("darwin", "x86_64", "x86_64-apple-darwin", ""),
+    "osx-arm64": ("darwin", "aarch64", "aarch64-apple-darwin", ""),
+    "win-64": ("windows", "x86_64", "x86_64-pc-windows-msvc", ".exe"),
+}
+
+KNOWN_SUBDIRS = tuple(_SUBDIRS)
+"""The ``--platform`` values ``ge pack`` accepts, in a stable order."""
+
+
+def platform_from_subdir(subdir: str) -> Platform:
+    """The :class:`Platform` named by a conda subdir such as ``linux-64``."""
+    key = subdir.strip().lower()
+    if key not in _SUBDIRS:
+        raise PlatformError(
+            f"unsupported platform: {subdir!r}",
+            hint="Use one of: " + ", ".join(KNOWN_SUBDIRS) + ".",
+        )
+    system, machine, uv_target, exe = _SUBDIRS[key]
+    return Platform(system, machine, key, uv_target, exe)
+
+
 def current_platform() -> Platform:
     system_name = _platform.system().lower()
     machine = _normalize_machine(_platform.machine())
 
     if sys.platform.startswith("linux") or system_name == "linux":
-        if machine == "aarch64":
-            return Platform("linux", machine, "linux-aarch64", "aarch64-unknown-linux-gnu", "")
-        return Platform("linux", machine, "linux-64", "x86_64-unknown-linux-gnu", "")
+        return platform_from_subdir("linux-aarch64" if machine == "aarch64" else "linux-64")
 
     if sys.platform == "darwin" or system_name == "darwin":
-        if machine == "aarch64":
-            return Platform("darwin", machine, "osx-arm64", "aarch64-apple-darwin", "")
-        return Platform("darwin", machine, "osx-64", "x86_64-apple-darwin", "")
+        return platform_from_subdir("osx-arm64" if machine == "aarch64" else "osx-64")
 
     if sys.platform == "win32" or system_name == "windows":
         if machine != "x86_64":
@@ -73,7 +97,7 @@ def current_platform() -> Platform:
                 hint="Native Windows GCC is currently available for x86_64 only. "
                 "Use WSL for Linux toolchains on Windows on ARM.",
             )
-        return Platform("windows", machine, "win-64", "x86_64-pc-windows-msvc", ".exe")
+        return platform_from_subdir("win-64")
 
     raise PlatformError(
         f"unsupported operating system: {_platform.system()}",

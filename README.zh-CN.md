@@ -224,6 +224,10 @@ ge run gcc13 -- cmake --version
 ge create gcc15 --gcc 15.2.0
 # 仅 Linux：指定更新的 glibc/sysroot 目标
 ge create gcc15-glibc228 --gcc 15.2.0 --sysroot 2.28
+# 离线机器或另一个操作系统：在这里把整套工具链下载成一个压缩包，
+# 在那里无需联网即可导入。
+ge pack --platform linux-64 --gcc 14
+ge import gcc-14-linux-64.tar.gz
 ```
 
 `ge` 还提供 `ge cc`、`ge gcc`、`ge g++`。`ge` 自己的选项必须放在第一个编译器
@@ -256,6 +260,8 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 | `ge cc` / `ge c++` | 按运行时策略调用环境 C/C++ 编译器（`ge gcc`/`ge g++` 是别名）。 |
 | `ge doctor [NAME]` | 检查编译器、glibc 目标、libstdc++、RPATH 和 uv 工具（`--binary`、`--target-glibc`、`--runtime`、`--json`）。 |
 | `ge bundle BINARY` | 复制二进制和所需 GCC 运行库，生成可重定位目录（`--dest`、`--env`、`--force`）。 |
+| `ge pack [NAME]` | 把整套工具链下载成一个可离线导入的压缩包：本机或 `--platform` 目标平台的 conda 包、Python 解释器、工具 wheel 和 micromamba/uv；本机不安装任何东西（`-o`、`--platform`、`--gcc`、`--sysroot`、`--python`、`--no-python`、`--tools`、`--runtime`、`--name`、`--no-engines`、`--force`）。 |
+| `ge import FILE` / `ge unpack FILE` | 不联网安装 `ge pack` 生成的压缩包：校验每个文件，缺少 micromamba/uv 时从包内安装，离线构建 conda 前缀，并用包内解释器创建 venv（`--name`、`--no-python`、`--use`、`--force`）。 |
 | `ge toolchain [NAME]` | 生成 CMake toolchain 文件（`--output`、`--print` 输出到 stdout、`--runtime`）。 |
 | `ge config` | 显示生效的默认值、超时、bootstrap 钉住版本/覆盖项、channel 和路径（`--json`）。 |
 | `ge version` | 打印 gcc-env 版本（`--json`）。 |
@@ -279,6 +285,9 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
   `micromamba clean --all --yes`（这也是 `ge remove` 提示它的原因）；
   `--python` 删除 `~/.ge/python/` 下不再被任何 `envs/*/venv/pyvenv.cfg` 引用的
   解释器；`--all` 全部执行；`--dry-run` 只列出将要删除的内容。
+- `ge pack` 为*目标*平台下载而不在本机安装任何东西（`ge pack NAME` 按已有
+  环境自己的锁定来打包），`ge import` 在没有网络的机器上安装结果；参见
+  [离线环境](#离线环境)。
 
 ## 工作原理
 
@@ -572,12 +581,86 @@ SHA-256 摘要仍会保护 bootstrap 压缩包；此时唯一没有证明的是�
 `UV_SYSTEM_CERTS=true` 可开启），所以只把 CA 装进系统证书库并不足以让
 `uv pip install` 工作。
 
+## 离线环境
+
+`ge create` 要求运行它的机器能联网：micromamba 要拉取 repodata 和 conda 包，
+uv 要拉取解释器和 wheel。`ge pack` 把这些工作挪到*能*联网的机器上，生成一个
+压缩包，再由 `ge import` 在完全离线的机器上安装——隔离网服务器、容器构建、
+教室都适用。它也能跨操作系统使用，因为打包时不会解压任何东西：Windows
+机器可以打包一套它根本跑不起来的 Linux 工具链。
+
+```console
+# 任何能联网的地方：为 Linux x86_64 解析 GCC 14 + glibc 2.17 sysroot，
+# 把所有东西（约 200 MB）下载进一个压缩包。
+ge pack --platform linux-64 --gcc 14 --sysroot 2.17
+# gcc-14-linux-64.tar.gz
+
+# 或者按已有环境的锁定原样打包：conda-meta 记录里有包的 URL 和摘要，
+# 缓存中的压缩包会被直接复用。
+ge pack gcc13
+
+# 在目标机器上，它只需要装好 `ge` 本身：
+ge import gcc-14-linux-64.tar.gz
+ge use gcc-14
+```
+
+压缩包里只有一个目录：
+
+```text
+gcc-14-linux-64/
+├── bundle.json     # 清单：平台、规格，以及每个文件及其 SHA-256
+├── explicit.txt    # micromamba explicit 锁定（<url>#<sha256>），供参考
+├── pkgs/           # conda 包，与 conda-forge 发布的完全一致
+├── python/         # 目标平台的独立 CPython 构建
+├── wheels/         # cmake、ninja——即 --tools 列出的工具——的目标平台 wheel
+└── engines/        # 目标平台的 micromamba 和 uv
+```
+
+`ge pack` 用 `micromamba create --dry-run --json --platform` 解析*目标*平台的
+工具链，逐个下载并按解析结果中的 SHA-256 校验；向 uv 询问在该平台上
+`--python` 会使用哪个解释器并下载该构建；用 `uv pip compile` 按目标平台的
+wheel 标签解析 `--tools`，再从 PyPI 拉取匹配的 wheel；最后附上目标平台钉住
+版本的 micromamba 与 uv 压缩包。`--platform` 取 conda 子目录名（`linux-64`、
+`linux-aarch64`、`osx-64`、`osx-arm64`、`win-64`），默认为本机。`--gcc`、
+`--sysroot`、`--runtime`、`--tools` 的含义与 `ge create` 相同，但默认值取
+*目标*平台的（例如 macOS 上是 GCC 15、没有 sysroot）。`-o` 指定压缩包
+（后缀 `.zip` 则写 zip；给目录则在其中使用默认文件名），`--name` 指定压缩包
+里记录的环境名；`--no-python` 省略解释器和 wheel，`--no-engines` 省略
+micromamba/uv 压缩包。
+
+`ge import`（别名 `ge unpack`）不需要网络：
+
+1. 读取压缩包中的 `bundle.json`（已解压的目录也可以），在解压任何内容之前
+   拒绝为其他平台打包的 bundle——conda 工具链是平台相关的。
+2. 解压压缩包并按 `bundle.json` 中的 SHA-256 校验每个文件；文件缺失或损坏
+   会在安装任何东西之前终止导入。
+3. 当机器上既没有 micromamba 也没有 uv 时，从 `engines/` 安装到 `~/.ge/bin`，
+   安装前按 `ge setup` 使用的同一组钉住摘要校验。
+4. 用 `micromamba create --offline` 从包内的压缩包构建 conda 前缀，发现
+   编译器并像 `ge create` 一样写入 `env.json`（含 explicit 锁定），因此导入
+   的环境与创建的环境没有区别。
+5. 用包内解释器创建 venv，并用 `uv pip install --no-index` 从包内 wheel 安装
+   工具。venv 不预装 pip、setuptools 和 wheel（否则还要多下载三个包）；如果
+   机器日后能联网，可用 `uv pip install pip` 补装。
+
+`--name` 以其他名字安装，`--no-python` 跳过 venv，`--use` 选中该环境，
+`--force` 像 `ge create --force` 一样以事务方式替换已有环境。导入的解释器位于
+`~/.ge/envs/NAME/python/`，因此 `ge remove` 会随环境一起回收它。
+
+Linux 压缩包要求目标是 glibc 系统（glibc 2.17 及以上，与钉住的 micromamba
+下限相同）；不支持 Alpine 等 musl 系统。解释器压缩包是唯一由 ge 记录而非
+校验摘要的文件——uv 没有单独发布它的摘要——因此其在 `bundle.json` 中的
+SHA-256 反映的是打包时通过 HTTPS 下载到的内容，并在导入时校验。其余每个
+文件在打包时按解析器或 PyPI 的摘要校验，导入时再校验一次。
+
 ## 平台说明
 
 ### Linux
 
 - 默认 sysroot 为 **glibc 2.17**，兼容性最广；需要更新的 glibc API 时可用
-  `--sysroot 2.28` 或 `2.39`。
+  `--sysroot 2.28` 或 `2.39`。sysroot 只在编译和链接时使用：conda-forge 的包，
+  以及用 `ge` 编出来的所有程序，运行时都用目标机器自己的 glibc（版本不低于
+  该值）。
 - 支持 `x86_64` 和 `aarch64`。
 - 仅限 glibc 发行版：钉住版本的 micromamba 和独立安装器的 CPython 都是 glibc
   构建，Alpine 等 musl 系统不支持（请使用 glibc 容器）。
@@ -664,7 +747,8 @@ src/gcc_env/
 ├── runtime.py       # ELF/PE/Mach-O 检查，ge doctor
 ├── bundle.py        # 可重定位打包：依赖闭包、RPATH 改写
 ├── cmake.py         # CMake toolchain 生成
-└── clean.py         # ge clean：回收缓存与孤立解释器
+├── clean.py         # ge clean：回收缓存与孤立解释器
+└── pack.py          # ge pack / ge import：离线 bundle、清单、压缩包
 ```
 
 ## 限制
@@ -679,6 +763,8 @@ src/gcc_env/
 - Linux 上 glibc 仍是系统依赖。2.17 sysroot 提供较广兼容性，但无法让程序运行
   在比该 glibc 更老的系统上。
 - macOS conda-forge GCC 版本较新；Apple 框架相关开发仍建议使用 Apple Clang。
+- `ge pack` 生成的 bundle 与平台相关，Linux bundle 要求目标机器的 glibc ≥ 2.17，
+  导入的 venv 不含 pip、setuptools、wheel 预装包（参见[离线环境](#离线环境)）。
 
 ## 许可证
 

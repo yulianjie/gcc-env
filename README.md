@@ -244,6 +244,10 @@ ge run gcc13 -- cmake --version
 ge create gcc15 --gcc 15.2.0
 # Linux only: choose a newer glibc/sysroot target.
 ge create gcc15-glibc228 --gcc 15.2.0 --sysroot 2.28
+# Air-gapped machine, or another OS: download a whole toolchain into one
+# archive here, install it there without network access.
+ge pack --platform linux-64 --gcc 14
+ge import gcc-14-linux-64.tar.gz
 ```
 
 `ge` also ships `ge cc`, `ge gcc` and `ge g++` aliases. Advanced compiler flags
@@ -276,6 +280,8 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 | `ge cc` / `ge c++` | Invoke the environment C/C++ compiler with the runtime policy applied (`ge gcc`/`ge g++` are aliases). |
 | `ge doctor [NAME]` | Check compiler, glibc target, libstdc++, RPATH, and uv tools (`--binary`, `--target-glibc`, `--runtime`, `--json`). |
 | `ge bundle BINARY` | Copy a binary plus the required GCC runtime into a relocatable folder (`--dest`, `--env`, `--force`). |
+| `ge pack [NAME]` | Download a whole toolchain into one archive for offline import: the conda packages for this machine or `--platform`, the Python interpreter, tool wheels and micromamba/uv; nothing is installed here (`-o`, `--platform`, `--gcc`, `--sysroot`, `--python`, `--no-python`, `--tools`, `--runtime`, `--name`, `--no-engines`, `--force`). |
+| `ge import FILE` / `ge unpack FILE` | Install a `ge pack` archive without network access: verifies every file, installs the bundled micromamba/uv when missing, builds the conda prefix offline and creates the venv from the bundled interpreter (`--name`, `--no-python`, `--use`, `--force`). |
 | `ge toolchain [NAME]` | Write a CMake toolchain file (`--output`, `--print` for stdout, `--runtime`). |
 | `ge config` | Show effective defaults, timeouts, bootstrap pins/overrides, channels, and paths (`--json`). |
 | `ge version` | Print the gcc-env version (`--json`). |
@@ -303,6 +309,10 @@ Use `ge COMMAND --help` for details. A few options deserve a note:
   `ge remove` suggests it), `--python` deletes interpreters under
   `~/.ge/python/` that no `envs/*/venv/pyvenv.cfg` references any more,
   `--all` does all of them, and `--dry-run` only lists what would go.
+- `ge pack` downloads for the *target* platform without installing anything
+  here (`ge pack NAME` packs an installed environment from its own lock), and
+  `ge import` installs the result on a machine without network access; see
+  [Offline environments](#offline-environments).
 
 ## How it works
 
@@ -621,12 +631,101 @@ installer adds it to the system store instead). Note that uv never consults the
 operating system's trust store by default (`UV_SYSTEM_CERTS=true` opts in), so a
 CA installed there is not enough for `uv pip install`.
 
+## Offline environments
+
+`ge create` needs network access on the machine that runs it: micromamba
+fetches repodata and the conda packages, uv fetches the interpreter and the
+wheels. `ge pack` moves all of that work to a machine that *has* network
+access and produces one archive that `ge import` installs on a machine that
+has none — an air-gapped server, a container build, a classroom. It also
+works across operating systems, because nothing is extracted while packing: a
+Windows machine can pack a Linux toolchain it could never run.
+
+```console
+# Anywhere with network access: resolve GCC 14 with the glibc 2.17 sysroot for
+# Linux x86_64 and download everything (roughly 200 MB) into one archive.
+ge pack --platform linux-64 --gcc 14 --sysroot 2.17
+# gcc-14-linux-64.tar.gz
+
+# Or pack an installed environment exactly as it is locked: its conda-meta
+# records carry the package URLs and digests, and cached tarballs are reused.
+ge pack gcc13
+
+# On the target machine, which only needs `ge` itself:
+ge import gcc-14-linux-64.tar.gz
+ge use gcc-14
+```
+
+The archive holds one directory:
+
+```text
+gcc-14-linux-64/
+├── bundle.json     # manifest: platform, specs, and every file with its SHA-256
+├── explicit.txt    # the micromamba explicit lock (<url>#<sha256>) for reference
+├── pkgs/           # conda packages, exactly as conda-forge serves them
+├── python/         # the standalone CPython build for the target platform
+├── wheels/         # cmake, ninja — whatever --tools lists — for that platform
+└── engines/        # micromamba and uv for the target platform
+```
+
+`ge pack` resolves the *target* platform's toolchain with `micromamba create
+--dry-run --json --platform` and downloads every package, checking it against
+the SHA-256 from the solution. It asks uv which interpreter it would use for
+`--python` on that platform and downloads that build; it resolves `--tools`
+with `uv pip compile` for the target's wheel tags and fetches the matching
+wheels from PyPI; and it adds the pinned micromamba and uv archives for the
+target platform. `--platform` takes a conda subdir (`linux-64`,
+`linux-aarch64`, `osx-64`, `osx-arm64`, `win-64`) and defaults to this
+machine. `--gcc`, `--sysroot`, `--runtime` and `--tools` mean what they mean
+for `ge create`, with the *target* platform's defaults (GCC 15 and no sysroot
+on macOS, for instance). `-o` picks the archive (a `.zip` suffix writes a zip
+file, a directory receives the default name) and `--name` the environment
+name recorded in it; `--no-python` leaves out the interpreter and wheels,
+`--no-engines` the micromamba/uv archives.
+
+`ge import` (alias `ge unpack`) needs no network access:
+
+1. It reads `bundle.json` from the archive (an already extracted directory
+   works too) and refuses a bundle packed for another platform before
+   extracting anything — conda toolchains are platform-specific.
+2. It extracts the archive and verifies every file against the SHA-256
+   digests in `bundle.json`; a missing or damaged file stops the import
+   before anything is installed.
+3. It installs micromamba and uv from `engines/` into `~/.ge/bin` when the
+   machine has neither, after checking them against the same pinned digests
+   `ge setup` uses.
+4. It builds the conda prefix with `micromamba create --offline` from the
+   packaged archives, discovers the compiler and writes `env.json` exactly
+   like `ge create`, explicit lock included, so the environment is
+   indistinguishable from a created one.
+5. It creates the venv from the bundled interpreter and installs the tools
+   from the bundled wheels with `uv pip install --no-index`. The venv is not
+   seeded with pip, setuptools and wheel (that would be three more
+   downloads); add them with `uv pip install pip` if the machine ever gets
+   network access.
+
+`--name` installs under another name, `--no-python` skips the venv, `--use`
+selects the environment, and `--force` replaces an existing one
+transactionally like `ge create --force`. The imported interpreter lives in
+`~/.ge/envs/NAME/python/`, so `ge remove` reclaims it with the environment.
+
+A Linux bundle needs a glibc system on the target (glibc 2.17 or newer, the
+same floor as the pinned micromamba); Alpine and other musl systems are not
+supported. The interpreter archive is the one file whose digest ge records
+rather than verifies — uv does not publish it separately — so its SHA-256 in
+`bundle.json` reflects what was downloaded over HTTPS at pack time and is
+checked on import. Every other file is verified against the solver's or
+PyPI's digest while packing and again while importing.
+
 ## Platform notes
 
 ### Linux
 
 - Default sysroot: **glibc 2.17**, the conda-forge default, for broad
   compatibility. Use `--sysroot 2.28` or `2.39` when you need newer glibc APIs.
+  The sysroot is used at compile and link time only: conda-forge packages, and
+  therefore everything built with `ge`, run against the target machine's own
+  glibc, which must be at least that version.
 - Native `x86_64` and `aarch64` are supported.
 - glibc distributions only: the pinned micromamba and the standalone
   installer's CPython are glibc builds, so Alpine and other musl systems are
@@ -723,7 +822,8 @@ src/gcc_env/
 ├── runtime.py       # ELF/PE/Mach-O inspection, ge doctor
 ├── bundle.py        # relocatable bundling: dependency closure, RPATH rewrite
 ├── cmake.py         # CMake toolchain generation
-└── clean.py         # ge clean: reclaim caches and orphaned interpreters
+├── clean.py         # ge clean: reclaim caches and orphaned interpreters
+└── pack.py          # ge pack / ge import: offline bundles, manifest, archive
 ```
 
 ## Limitations
@@ -742,6 +842,9 @@ src/gcc_env/
   that glibc.
 - macOS GCC from conda-forge is newer than the usual Homebrew GCC versions;
   Apple's Clang remains the platform default for Apple-specific frameworks.
+- `ge pack` bundles are platform-specific, a Linux bundle needs glibc 2.17 or
+  newer on the target machine, and an imported venv lacks the pip, setuptools
+  and wheel seed packages (see [Offline environments](#offline-environments)).
 
 ## License
 

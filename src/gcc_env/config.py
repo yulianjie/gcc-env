@@ -29,7 +29,9 @@ class Defaults:
     venv_timeout: float = 900.0
 
 
-def _platform_defaults(platform: Platform) -> Defaults:
+def platform_defaults(platform: Platform) -> Defaults:
+    """The built-in defaults for *platform*: the GCC line conda-forge carries
+    there (15 on macOS, 14 elsewhere) and, on Linux, the glibc 2.17 sysroot."""
     if platform.is_macos:
         # conda-forge's native GCC packages start at 15.2.
         gcc = "15"
@@ -207,7 +209,7 @@ class Config:
         if root is not None:
             default_root = Path(root).expanduser()
         root_path = default_root.resolve()
-        defaults = _platform_defaults(platform)
+        defaults = platform_defaults(platform)
 
         data: dict = {}
         config_file = root_path / "config.toml"
