@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shlex
@@ -80,6 +81,11 @@ examples:
   ge import gcc-14-linux-64.tar.gz  install such an archive without network access
   ge update                        upgrade gcc-env itself (any install method)
   ge uninstall --purge             remove gcc-env, its shell hook and ~/.ge
+
+Commands may be abbreviated to any unambiguous prefix: 'ge a gcc13' is
+'ge activate gcc13', 'ge cl' is 'ge clean'.  A full command or alias always
+wins ('ge shell' is never 'shell-init'); 'ge c' is ambiguous and names the
+candidates.
 
 Run 'ge <command> --help' for command-specific help.
 """
@@ -417,6 +423,55 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_text, add_help=False)
 
     return parser
+
+
+@functools.cache
+def _command_names() -> dict[str, str]:
+    """Map every word ``ge`` accepts as a command to that command's canonical name.
+
+    ``add_parser(name, aliases=[...])`` registers one subparser object under
+    every alias, so names that share a parser object are the same command and
+    the first of them (``list``, not ``ls``) is the canonical one.  Deriving the
+    table from ``build_parser()`` keeps it from drifting.
+    """
+    sub = next(
+        action
+        for action in build_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    canonical_of: dict[int, str] = {}
+    names: dict[str, str] = {}
+    for name, command in sub.choices.items():
+        names[name] = canonical_of.setdefault(id(command), name)
+    return names
+
+
+def _expand_abbreviation(argv: list[str]) -> list[str]:
+    """Replace an unambiguous command abbreviation in *argv* by the full command.
+
+    ``ge a gcc13`` becomes ``ge activate gcc13`` and ``ge cl`` becomes
+    ``ge clean``.  A complete command or alias always wins, so ``ge shell`` is
+    never read as ``shell-init``.  A prefix shared by several commands is
+    ambiguous and reported; an unknown word is left for argparse to reject.
+    Only the command position is examined.
+    """
+    if not argv:
+        return argv
+    token = argv[0]
+    if token.startswith("-"):
+        return argv
+    names = _command_names()
+    if token in names:
+        return argv
+    matches = sorted({canonical for name, canonical in names.items() if name.startswith(token)})
+    if not matches:
+        return argv
+    if len(matches) > 1:
+        raise UsageError(
+            f"ambiguous command '{token}': " + ", ".join(matches),
+            hint="Type more of the command name; 'ge --help' lists every command.",
+        )
+    return [matches[0], *argv[1:]]
 
 
 def _parse_tools(value: str | None) -> tuple[str, ...] | None:
@@ -1380,12 +1435,17 @@ def _run(action: Callable[[], int]) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     configure_streams()
+    return _run(lambda: _dispatch(argv))
+
+
+def _dispatch(argv: list[str]) -> int:
+    """Expand the command abbreviation, then route *argv* (no program name)."""
+    argv = _expand_abbreviation(argv)
     if argv and argv[0] in _COMPILER_KINDS:
         kind, tokens = argv[0], argv[1:]
-        return _run(lambda: _compiler_command(kind, tokens))
+        return _compiler_command(kind, tokens)
     if argv and argv[0] == "run":
-        tokens = argv[1:]
-        return _run(lambda: _run_command_manual(tokens))
+        return _run_command_manual(argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1419,16 +1479,12 @@ def main(argv: list[str] | None = None) -> int:
         "upgrade": cmd_update,
         "uninstall": cmd_uninstall,
     }
-
-    def dispatch_command() -> int:
-        handler = dispatch.get(args.command)
-        if handler is None:
-            raise UsageError(f"unknown command: {args.command}")
-        config = Config.load()
-        manager = EnvManager(config)
-        return handler(args, config, manager)
-
-    return _run(dispatch_command)
+    handler = dispatch.get(args.command)
+    if handler is None:
+        raise UsageError(f"unknown command: {args.command}")
+    config = Config.load()
+    manager = EnvManager(config)
+    return handler(args, config, manager)
 
 
 if __name__ == "__main__":  # pragma: no cover

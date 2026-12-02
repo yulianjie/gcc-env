@@ -10,6 +10,7 @@ Each test maps to a specific defect listed in the fix-cli task:
 6. Every command, including read-only ones, created the full ``~/.ge`` layout.
 7. ``--auto`` was labelled "internal" yet shown in ``ge activate --help``.
 8. ``_print_hook_hint`` sent cmd.exe users to ``shell-init --install``, which fails for cmd.
+9. Commands accept unambiguous prefixes (``ge a gcc13`` = ``ge activate gcc13``).
 
 Note on stderr: ``util._emit`` binds ``stream=sys.stderr`` as a default argument at
 import time, so pytest's capture (which swaps ``sys.stderr``) never sees gcc-env's
@@ -18,6 +19,8 @@ messages. The autouse fixture below re-routes ``_emit`` to the live ``sys.stderr
 
 from __future__ import annotations
 
+import argparse
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -25,7 +28,15 @@ from pathlib import Path
 import pytest
 
 from gcc_env import cli
-from gcc_env.cli import EXAMPLES, _compiler_command, _print_hook_hint, build_parser, main
+from gcc_env.cli import (
+    EXAMPLES,
+    _command_names,
+    _compiler_command,
+    _expand_abbreviation,
+    _print_hook_hint,
+    build_parser,
+    main,
+)
 from gcc_env.errors import GeError, UsageError
 
 from .conftest import make_environment
@@ -677,6 +688,195 @@ def test_activate_with_print_code_in_cmd_prints_set_commands(
         monkey.undo()
     assert code == 0
     assert f'set "CC={installed_env.cc}"' in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 9. Commands accept unambiguous prefixes
+# ---------------------------------------------------------------------------
+
+# Every canonical command with the prefixes the parser allows for it.
+_AMBIGUOUS = {
+    "c": {"c++", "cc", "clean", "config", "create", "current"},
+    "g": {"g++", "gcc"},
+    "r": {"remove", "run"},
+    "s": {"setup", "shell", "shell-init", "status", "use"},
+    "sh": {"shell", "shell-init"},
+    "u": {"import", "uninstall", "update", "use"},
+    "un": {"import", "uninstall"},
+    "i": {"import", "info"},
+    "d": {"deactivate", "doctor"},
+    "b": {"bootstrap", "bundle"},
+}
+
+
+def _parser_choices() -> set[str]:
+    action = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    return set(action.choices)
+
+
+def test_command_names_cover_every_parser_choice() -> None:
+    names = _command_names()
+    assert set(names) == _parser_choices()
+    # Aliases map to the command whose parser object they share.
+    for alias, canonical in {
+        "ls": "list",
+        "switch": "use",
+        "rm": "remove",
+        "unpack": "import",
+        "upgrade": "update",
+    }.items():
+        assert names[alias] == canonical
+    # ... and every canonical name maps to itself.
+    assert all(names[name] == name for name in names.values())
+    # No full command or alias is ever rewritten.
+    for choice in _parser_choices():
+        argv = [choice]
+        assert _expand_abbreviation(argv) is argv
+
+
+@pytest.mark.parametrize(
+    ("abbreviation", "command"),
+    [
+        ("a", "activate"),
+        ("ac", "activate"),
+        ("l", "list"),  # prefix of both 'list' and its alias 'ls': one command
+        ("li", "list"),
+        ("sw", "use"),  # prefix of an alias only
+        ("re", "remove"),
+        ("ru", "run"),
+        ("cl", "clean"),
+        ("co", "config"),
+        ("cr", "create"),
+        ("cu", "current"),
+        ("se", "setup"),
+        ("st", "status"),
+        ("sta", "status"),
+        ("shell-i", "shell-init"),
+        ("do", "doctor"),
+        ("de", "deactivate"),
+        ("bo", "bootstrap"),
+        ("bu", "bundle"),
+        ("t", "toolchain"),
+        ("p", "pack"),
+        ("imp", "import"),
+        ("inf", "info"),
+        ("unp", "import"),
+        ("uni", "uninstall"),
+        ("upd", "update"),
+        ("upg", "update"),
+        ("v", "version"),
+        ("gc", "gcc"),
+        ("g+", "g++"),
+        ("c+", "c++"),
+    ],
+)
+def test_abbreviation_expands_to_the_command(abbreviation: str, command: str) -> None:
+    assert _expand_abbreviation([abbreviation]) == [command]
+    # Only the command position is touched; the rest passes through verbatim.
+    assert _expand_abbreviation([abbreviation, "-y", "x"]) == [command, "-y", "x"]
+
+
+@pytest.mark.parametrize("token", ["", "-h", "--version", "--help", "-x"])
+def test_options_and_empty_argv_are_left_alone(token: str) -> None:
+    argv = [token] if token else []
+    assert _expand_abbreviation(argv) is argv
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["ls", "--json"],
+        ["rm", "gcc14"],
+        ["switch", "gcc13"],
+        ["unpack", "x.tar.gz"],
+        ["upgrade"],
+        ["shell"],  # a full command wins over shell-init
+        ["shell-init"],
+        ["activate", "gcc14"],
+        ["cc", "main.c"],
+        ["c++", "main.cpp"],
+        ["run", "--", "cmake"],
+    ],
+)
+def test_full_names_and_aliases_win_over_prefix_expansion(argv: list[str]) -> None:
+    assert _expand_abbreviation(argv) is argv
+
+
+@pytest.mark.parametrize("token", ["zz", "nonexistent-cmd", "activatex", "l-", "c++x"])
+def test_unknown_words_are_left_for_argparse_to_reject(token: str) -> None:
+    assert _expand_abbreviation([token]) == [token]
+
+
+@pytest.mark.parametrize(("token", "candidates"), sorted(_AMBIGUOUS.items()))
+def test_ambiguous_prefix_is_a_usage_error(token: str, candidates: set[str]) -> None:
+    with pytest.raises(UsageError) as exc:
+        _expand_abbreviation([token])
+    assert exc.value.exit_code == 2
+    assert exc.value.message == f"ambiguous command '{token}': " + ", ".join(sorted(candidates))
+    assert "'ge --help'" in (exc.value.hint or "")
+
+
+def test_ambiguous_prefix_through_main(capsys: pytest.CaptureFixture[str], cli_root: Path) -> None:
+    assert main(["c"]) == 2
+    err = capsys.readouterr().err
+    assert "ambiguous command 'c': c++, cc, clean, config, create, current" in err
+    assert "Traceback" not in err
+
+
+def test_activate_abbreviation_through_main(
+    capsys: pytest.CaptureFixture[str], installed_env
+) -> None:
+    """The example from the feature request: ``ge a gcc13`` = ``ge activate gcc13``."""
+    assert main(["a", "gcc14", "--shell", "bash", "--print-code"]) == 0
+    assert "export CC=" in capsys.readouterr().out
+    # The same session state as the full command: global activation enabled.
+    assert installed_env.config.active_path.read_text(encoding="utf-8").strip() == "gcc14"
+
+
+def test_use_abbreviation_through_main(capsys, cli_root: Path, config, installed_env) -> None:
+    make_environment(config, name="gcc13")
+    assert main(["sw", "gcc13"]) == 0
+    assert config.current_path.read_text(encoding="utf-8").strip() == "gcc13"
+
+
+def test_list_abbreviation_through_main(capsys: pytest.CaptureFixture[str], installed_env) -> None:
+    assert main(["li", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["current"] == "gcc14"
+
+
+def test_run_abbreviation_through_main(monkeypatch: pytest.MonkeyPatch, installed_env) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "run_inherit", _recording_run(calls))
+    assert main(["ru", "gcc14", "--", "ninja", "-v"]) == 0
+    assert calls == [["ninja", "-v"]]
+
+
+@pytest.mark.parametrize(("kind", "compiler"), [("gc", "cc"), ("g+", "cxx")])
+def test_compiler_abbreviations_through_main(
+    capsys: pytest.CaptureFixture[str], installed_env, kind: str, compiler: str
+) -> None:
+    assert main([kind, "--print-command", "-c", "x.c"]) == 0
+    assert capsys.readouterr().out.strip().startswith(_q(getattr(installed_env, compiler)))
+
+
+def test_unknown_abbreviation_keeps_argparse_error(
+    capsys: pytest.CaptureFixture[str], cli_root: Path
+) -> None:
+    # 'lst' is a prefix of neither 'list' nor 'ls'; argparse rejects it as before.
+    with pytest.raises(SystemExit) as exc:
+        main(["lst"])
+    assert exc.value.code == 2
+    assert "invalid choice: 'lst'" in capsys.readouterr().err
+
+
+def test_help_text_documents_abbreviations() -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+    # The note must not read as an example line, or the example test would
+    # try to parse 'ge a gcc13' with argparse itself.
+    assert "ge a gcc13" in EXAMPLES
+    assert all(not line.strip().startswith("ge a ") for line in EXAMPLES.splitlines())
 
 
 # ---------------------------------------------------------------------------

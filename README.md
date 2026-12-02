@@ -339,6 +339,12 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 | `ge update [VERSION]` / `ge upgrade` | Update gcc-env itself through whichever way it was installed: a standalone install downloads the verified release wheel into its runtime, uv tool/pipx/pip installs go through their package manager; environments are never touched (`--check` only reports and exits 1 when a release is available, `--force` reinstalls, `--json`). |
 | `ge uninstall` | Remove gcc-env itself and its shell hook from every profile (or only `--profile PATH`); environments and caches under `GE_ROOT` are kept unless `--purge` deletes them (`--yes` skips the confirmation). |
 
+Any command may be abbreviated to a prefix that identifies exactly one command:
+`ge a gcc13` is `ge activate gcc13`, `ge cl` is `ge clean`, and `ge unp` is
+`ge import`. A full name or alias always wins (`ge shell` is never `shell-init`),
+and a prefix shared by several commands is refused as ambiguous with the list of
+candidates (`ge c` names `cc`, `c++`, `clean`, `config`, `create` and `current`).
+
 Use `ge COMMAND --help` for details. A few options deserve a note:
 
 - `ge shell` starts bash/zsh/fish without their startup files by default;

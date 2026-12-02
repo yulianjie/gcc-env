@@ -309,6 +309,12 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 | `ge update [VERSION]` / `ge upgrade` | 按安装方式更新 gcc-env 本身：独立安装把校验过的 Release wheel 装进自己的运行时，uv tool/pipx/pip 安装交给对应的包管理器；从不触碰环境（`--check` 只报告且有新版本时退出 1，`--force` 重新安装，`--json`）。 |
 | `ge uninstall` | 删除 gcc-env 本身，并从每个 profile 移除其 shell hook（或只用 `--profile PATH` 指定的那个）；`GE_ROOT` 下的环境和缓存默认保留，`--purge` 才删除（`--yes` 跳过确认）。 |
 
+任何命令都可以简写为能唯一确定一条命令的前缀：`ge a gcc13` 等价于
+`ge activate gcc13`，`ge cl` 等价于 `ge clean`，`ge unp` 等价于 `ge import`。
+完整命令名或别名总是优先（`ge shell` 绝不会被当作 `shell-init`）；若一个前缀
+同时是多条命令的前缀，则报错并列为歧义，同时列出候选命令（例如 `ge c` 会列出
+`cc`、`c++`、`clean`、`config`、`create` 和 `current`）。
+
 详情请用 `ge COMMAND --help`。有几点值得单独说明：
 
 - `ge shell` 默认启动的 bash/zsh/fish 不加载启动文件；`--rc` 加载它们，
