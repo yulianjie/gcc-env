@@ -52,8 +52,9 @@ DESCRIPTION = """\
 gcc-env (ge) manages isolated GCC/C++ toolchains on Linux, macOS and Windows.
 
 It installs compilers from conda-forge with micromamba, creates a Python
-virtual environment with uv for build tooling (cmake, ninja, ...), and provides
-one-command switching plus portable-runtime helpers for libstdc++.
+virtual environment with uv for build tooling (cmake, ninja, ...), provides
+one-command switching plus portable-runtime helpers for libstdc++, and packs
+whole toolchains into archives that other machines import without network access.
 """
 
 EXAMPLES = """\

@@ -31,7 +31,9 @@ system compiler, ABI-incompatible `libstdc++`, and build scripts that cache
 
 - **Real GCC, not a shim.** Compilers come from conda-forge's `gcc_*`/`gxx_*`
   packages. Linux uses the `sysroot_linux-64` package (default glibc **2.17**),
-  so new compilers can still produce binaries for old distributions.
+  so new compilers can still produce binaries for old distributions: the
+  sysroot caps the glibc symbol versions a binary may need, while at run time
+  the binary uses the target machine's own glibc (see [Platform notes](#platform-notes)).
 - **One prefix per version.** `~/.ge/envs/<name>` contains the conda toolchain
   and a separate uv virtual environment. Nothing is installed system-wide.
 - **uv for build tooling.** Each environment gets its own Python venv with
@@ -39,6 +41,9 @@ system compiler, ABI-incompatible `libstdc++`, and build scripts that cache
 - **Portable output.** `ge c++` links the C++ runtime statically by default and
   `ge bundle` can produce a relocatable directory with `libstdc++` next to your
   application instead of depending on the target machine.
+- **Offline and cross-platform bundles.** `ge pack` downloads a whole toolchain
+  — for this machine or, with `--platform`, for another operating system — into
+  one archive, and `ge import` installs it on a machine without network access.
 - **Bare compiler names.** After activation, `c`, `cc`, `gcc`, `c++`, and `g++`
   are available directly (no `ge` prefix) through per-environment shims.
 - **Explainable diagnosis.** `ge doctor` compiles a probe, reads `GLIBC_*`,
@@ -56,7 +61,9 @@ system compiler, ABI-incompatible `libstdc++`, and build scripts that cache
   **micro.mamba.pm** (the micromamba release), **GitHub** (uv releases, the
   standalone installer's CPython and wheel, and — when uv has to download one —
   CPython builds), and **pypi.org** (the `pip` seed and build tools such as
-  cmake/ninja)
+  cmake/ninja). A machine without it can be set up from a `ge pack` archive
+  made elsewhere: `ge import` needs no network at all (see
+  [Offline environments](#offline-environments)).
 - ~1 GB disk space per toolchain (shared package caches reduce this)
 
 `ge` uses the first **micromamba** and **uv** it finds: the `GE_MICROMAMBA`/
@@ -489,6 +496,18 @@ may be *higher* than the real requirement, so `ge doctor` reports those lines
 as `warn` rather than `ok`, and `--json` carries `version_source`
 (`readelf`, `raw-scan`, or `none`).
 
+The `GLIBC_*` check is the glibc counterpart of the libstdc++ problem, with one
+difference: unlike `libstdc++`, glibc cannot be shipped next to a binary.
+`sysroot_linux-64` is a *link-time* target — its headers and libraries cap the
+glibc symbol versions the compiler emits (2.17 by default), which is why
+binaries built with `ge` run on any distribution with a newer glibc — but every
+binary still starts through the system's own `ld-linux` and `libc.so.6`,
+exactly like every conda-forge package. When the target machine's glibc is
+older than the symbols a binary needs, the fixes are an older `--sysroot` for
+the toolchain or a fully static link (`ge c++ -- -static …`, with the usual
+caveats: `dlopen` then does not work and NSS functions such as `getaddrinfo`
+still expect a matching glibc on the target), never a bundled `libc.so.6`.
+
 ### Creating a portable bundle
 
 ```console
@@ -750,7 +769,12 @@ PyPI's digest while packing and again while importing.
 
 - Native **MinGW-w64 (UCRT)** GCC is installed from `gcc_win-64`/`gxx_win-64`.
   This is not MSVC: it produces native Windows executables with the MinGW ABI.
-- `x86_64` only. Use WSL for Linux toolchains on Windows on ARM.
+- `x86_64` only. Use WSL to *run* a Linux toolchain on Windows (on Windows on
+  ARM that is the only way). *Packing* a Linux toolchain for another machine
+  works natively on any Windows host, though: `ge pack --platform linux-64`
+  (or `linux-aarch64`) downloads without extracting anything, and the archive
+  is imported on the Linux machine with `ge import` (see
+  [Offline environments](#offline-environments)).
 - The default static runtime produces an `.exe` whose only imports are Windows
   UCRT functions, making it easy to distribute.
 - `ge shell` starts PowerShell (or `cmd` if PowerShell is unavailable) with the
@@ -774,6 +798,11 @@ The repository contains:
   and SHA-256 checksums, smoke-tests both installers against that fresh
   release, and can optionally publish to PyPI when the `PYPI_PUBLISH`
   repository variable and `PYPI_API_TOKEN` secret are configured.
+
+Build agents without network access follow the same split: run `ge pack` on a
+connected machine or CI stage, ship the archive, and `ge import` it on the
+agent; the imported environment is indistinguishable from a created one (see
+[Offline environments](#offline-environments)).
 
 Create a release (the version lives in `src/gcc_env/__init__.py` and is read
 from there by hatchling):

@@ -27,13 +27,17 @@ Linux 完全一致。
 
 - **真正的 GCC**：编译器来自 conda-forge 的 `gcc_*` / `gxx_*` 包。Linux 默认
   使用 `sysroot_linux-64`（glibc **2.17**），新编译器也能产出兼容旧发行版的
-  二进制。
+  二进制：sysroot 限定了二进制可能需要的 glibc 符号版本上限，而运行时
+  二进制使用的是目标机器自己的 glibc（见[平台说明](#平台说明)）。
 - **每个版本独立前缀**：`~/.ge/envs/<name>` 同时包含 conda 工具链和独立的 uv
   虚拟环境，不污染系统。
 - **uv 管理构建工具**：每个环境有自己的 Python venv，由 uv 安装 `cmake`、
   `ninja`（可配置）。
 - **可分发产物**：`ge c++` 默认静态链接 C++ 运行时；`ge bundle` 可把
   `libstdc++` 等运行库复制到应用目录，生成可重定位分发包。
+- **离线、跨平台打包**：`ge pack` 把整套工具链——本机的，或用 `--platform`
+  指定的其他操作系统的——下载成一个压缩包；`ge import` 在没有网络的机器上
+  安装它。
 - **裸编译器名**：激活后可直接使用 `c`、`cc`、`gcc`、`c++`、`g++`，无需
   `ge` 前缀。
 - **可解释的诊断**：`ge doctor` 会编译探针，读取 `GLIBC_*`、`GLIBCXX_*`、
@@ -49,7 +53,9 @@ Linux 完全一致。
 - 首次 bootstrap 需要联网访问：**conda-forge**（GCC 工具链）、
   **micro.mamba.pm**（micromamba 发行版）、**GitHub**（uv 发行版、独立安装器
   的 CPython 与 wheel；uv 需要下载 CPython 时也从这里获取）以及
-  **pypi.org**（`pip` 种子和 cmake/ninja 等构建工具）
+  **pypi.org**（`pip` 种子和 cmake/ninja 等构建工具）。没有网络的机器可以用
+  别处生成的 `ge pack` 压缩包来部署：`ge import` 完全不需要联网（见
+  [离线环境](#离线环境)）。
 - 每个工具链约 1 GB 磁盘空间（共享包缓存可以减少占用）
 
 `ge` 按顺序使用找到的第一个 **micromamba** 和 **uv**：先看 `GE_MICROMAMBA`/
@@ -450,6 +456,16 @@ ge doctor gcc13 --binary ./app --target-glibc 2.17 --json
 `--json` 输出中的 `version_source`（`readelf`、`raw-scan` 或 `none`）会标明
 来源。
 
+`GLIBC_*` 检查是 glibc 版的 libstdc++ 问题，但有一点不同：glibc 不能像
+`libstdc++` 那样随二进制一起分发。`sysroot_linux-64` 是一个*链接期*目标——
+它的头文件和库限定了编译器生成的 glibc 符号版本上限（默认 2.17），这也是用
+`ge` 编出的二进制能在任何 glibc 更新的发行版上运行的原因；但每个二进制启动
+时走的仍然是系统自己的 `ld-linux` 和 `libc.so.6`，与所有 conda-forge 包一样。
+如果目标机器的 glibc 比二进制需要的符号更旧，解决办法是给工具链换更旧的
+`--sysroot`，或者完全静态链接（`ge c++ -- -static …`，并接受通常的代价：
+`dlopen` 不可用，`getaddrinfo` 等 NSS 函数在目标机上仍需要匹配的 glibc），
+而不是打包一份 `libc.so.6`。
+
 ### 生成可分发目录
 
 ```console
@@ -681,7 +697,11 @@ SHA-256 反映的是打包时通过 HTTPS 下载到的内容，并在导入时�
 ### Windows
 
 - 原生 **MinGW-w64（UCRT）** GCC，来自 `gcc_win-64`/`gxx_win-64`，不是 MSVC。
-- 仅支持 `x86_64`；Windows on ARM 请使用 WSL。
+- 仅支持 `x86_64`。要在 Windows 上*运行* Linux 工具链请使用 WSL（Windows on
+  ARM 只能这样）。不过，为其他机器*打包* Linux 工具链在任何 Windows 主机上
+  都可以原生完成：`ge pack --platform linux-64`（或 `linux-aarch64`）只下载、
+  不解压任何东西，压缩包在 Linux 机器上用 `ge import` 导入即可（见
+  [离线环境](#离线环境)）。
 - 默认静态运行时生成的 `.exe` 只依赖 Windows UCRT，便于分发。
 - `ge shell` 会启动 PowerShell（不可用时用 `cmd`）并注入环境。
   `ge activate --shell powershell` 打印可供 `Invoke-Expression` 使用的代码。
@@ -701,6 +721,10 @@ SHA-256 反映的是打包时通过 HTTPS 下载到的内容，并在导入时�
   `install.sh`/`install.ps1` 和 SHA-256 校验和的 **GitHub Release**，针对这个
   新 Release 对两个安装器做 smoke test；配置 `PYPI_PUBLISH` 仓库变量和
   `PYPI_API_TOKEN` secret 后可发布到 PyPI。
+
+没有网络的构建节点也可以照此拆分：在能联网的机器或 CI 阶段运行 `ge pack`，
+把压缩包送到节点后用 `ge import` 导入；导入的环境与创建的环境没有区别
+（见[离线环境](#离线环境)）。
 
 发布（版本号唯一来源是 `src/gcc_env/__init__.py`，由 hatchling 从那里读取）：
 
