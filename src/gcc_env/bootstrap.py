@@ -18,12 +18,12 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .config import Config
 from .errors import CommandError, DownloadError
 from .platforms import Platform
 from .util import (
+    check_url_scheme,
     download,
     find_named_files,
     info,
@@ -98,7 +98,6 @@ _MISSING_HINTS = {
     "micromamba": "Run 'ge setup' to download a private micromamba automatically.",
 }
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_TRUTHY = {"1", "true", "yes"}
 
 
 def _chmod_exec(path: Path) -> None:
@@ -334,21 +333,7 @@ class Bootstrap:
 
     @staticmethod
     def _check_scheme(url: str, tool: str) -> None:
-        scheme = urlsplit(url).scheme.lower()
-        if scheme == "https":
-            return
-        allowed = (_env("GE_ALLOW_INSECURE_BOOTSTRAP_URL") or "").lower()
-        if allowed in _TRUTHY:
-            warn(
-                f"allowing non-HTTPS {tool} download URL ({scheme or 'no scheme'}) because "
-                "GE_ALLOW_INSECURE_BOOTSTRAP_URL is set"
-            )
-            return
-        raise DownloadError(
-            f"refusing to download {tool} from a non-HTTPS URL: {url}",
-            hint="Use an https:// URL, or set GE_ALLOW_INSECURE_BOOTSTRAP_URL=1 "
-            "on an isolated network.",
-        )
+        check_url_scheme(url, tool)
 
     def _verify_checksum(self, plan: DownloadPlan, archive: Path | None = None) -> None:
         archive = archive or plan.archive

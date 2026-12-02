@@ -106,11 +106,10 @@ Both scripts are also attached to every release and covered by its
 of `main`.
 
 Running the installer again upgrades in place (a runtime of the same pin is
-reused, older ones are removed). Uninstall with
-`rm -rf ~/.ge/standalone ~/.local/bin/ge`, or on Windows
-`Remove-Item -Recurse -Force "$env:USERPROFILE\.ge\standalone", "$env:USERPROFILE\.local\bin\ge.exe"`.
-The installer takes no arguments (it is piped into `sh`/`iex`), so it is
-configured through environment variables:
+reused, older ones are removed); `ge update` does the same without the script
+(see [Updating and uninstalling](#updating-and-uninstalling)). The installer
+takes no arguments (it is piped into `sh`/`iex`), so it is configured through
+environment variables:
 
 - `GE_VERSION` — the release to install: `latest` (default), `0.3.3`, or `v0.3.3`.
 - `GE_INSTALL_DIR` — where the launcher goes (`~/.local/bin`, or `$XDG_BIN_HOME`).
@@ -162,6 +161,51 @@ Verify:
 ge --version
 ge bootstrap
 ```
+
+### Updating and uninstalling
+
+`ge` manages its own installation, whichever of the ways above brought it
+onto the machine. It works out how it was installed from where the running
+`ge` lives, so the same two commands work everywhere:
+
+```console
+ge update              # upgrade gcc-env itself to the latest GitHub Release
+ge update --check      # only report; exit status 1 when a release is available
+ge update 0.3.3        # install (or downgrade to) that release
+ge uninstall           # remove the launcher, the package and the shell hook
+ge uninstall --purge   # ... and every environment, cache and config.toml
+```
+
+- A **standalone** install is updated like the installer does it: the
+  release's `SHA256SUMS` names the wheel and its digest, the wheel is
+  downloaded (or taken from `~/.ge/cache/downloads` when the digest matches),
+  verified, and installed into the private runtime with its pip. The
+  `GE_WHEEL`, `GE_WHEEL_URL` and `GE_WHEEL_SHA256` variables steer this
+  exactly as they steer the installer (a local wheel, a mirror). Nothing
+  else under `~/.ge` is touched, and the pinned CPython runtime stays.
+- **uv tool**, **pipx** and **pip** installs are handed to the tool that owns
+  them: `uv tool upgrade gcc-env` (or `uv tool install --force gcc-env==X`
+  for a specific release), `pipx upgrade gcc-env` and `python -m pip install
+  --upgrade gcc-env`. The latest version is looked up first, so an
+  up-to-date installation runs no package manager at all; if the lookup
+  fails (no GitHub access, say) the package manager still gets to try.
+- `ge update` never touches environments or configuration, and the shell
+  hook in your profiles needs no change after an update (it asks `ge
+  shell-init` for the current code at every shell start). Running `ge`
+  processes keep the previous version until they exit.
+- `ge uninstall` asks for confirmation (`--yes` for scripts; a
+  non-interactive session without it is an error, exit 2). It removes the
+  `gcc-env` block from every profile `ge shell-init --install` edits (or
+  only from `--profile PATH`, for a hook installed into a custom profile),
+  then the program itself. Environments, caches and `config.toml` under
+  `~/.ge` are kept unless `--purge` is given; `--purge` deletes only what
+  `ge` created there (a `GE_ROOT` that holds other files keeps them, and a
+  micromamba root configured outside `GE_ROOT` is never removed). Restart
+  open shells afterwards: they still carry the `ge()` shell function.
+- Windows keeps the files of a running program locked, so a standalone
+  `ge` cannot delete its own interpreter or launcher while it runs;
+  `ge uninstall` hands those to a PowerShell that removes them about two
+  seconds after `ge` exits and says so.
 
 ### Bootstrap downloads are pinned and verified
 
@@ -292,6 +336,8 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 | `ge toolchain [NAME]` | Write a CMake toolchain file (`--output`, `--print` for stdout, `--runtime`). |
 | `ge config` | Show effective defaults, timeouts, bootstrap pins/overrides, channels, and paths (`--json`). |
 | `ge version` | Print the gcc-env version (`--json`). |
+| `ge update [VERSION]` / `ge upgrade` | Update gcc-env itself through whichever way it was installed: a standalone install downloads the verified release wheel into its runtime, uv tool/pipx/pip installs go through their package manager; environments are never touched (`--check` only reports and exits 1 when a release is available, `--force` reinstalls, `--json`). |
+| `ge uninstall` | Remove gcc-env itself and its shell hook from every profile (or only `--profile PATH`); environments and caches under `GE_ROOT` are kept unless `--purge` deletes them (`--yes` skips the confirmation). |
 
 Use `ge COMMAND --help` for details. A few options deserve a note:
 
@@ -592,6 +638,8 @@ Common environment variables (they override `config.toml`):
 | `GE_ALLOW_INSECURE_BOOTSTRAP_URL` | `1` allows non-`https://` bootstrap URLs (isolated networks only). |
 | `GE_SSL_VERIFY` | `false` disables TLS certificate verification for ge, uv and micromamba (isolated networks only; also `[defaults].ssl_verify`). |
 | `GE_CA_BUNDLE` | PEM bundle trusted instead of the system store for every HTTPS request (also `[defaults].ca_bundle`). |
+| `GE_WHEEL` | Standalone installs: `ge update` installs this local wheel instead of downloading the latest release (checked against `GE_WHEEL_SHA256` when set); the installers accept it too. |
+| `GE_WHEEL_URL`, `GE_WHEEL_SHA256` | Standalone installs: fetch the wheel for `ge update` (or the installer) from this mirror URL; the URL requires the matching `GE_WHEEL_SHA256`. |
 | `GE_NO_AUTO_ACTIVATE` | Set to `1` in a shell to skip global auto-activation there. |
 | `GE_PROMPT_MODIFIER` | Exported by `ge activate` as `"(name) "` for prompt frameworks (see [Global activation and prompts](#global-activation-and-prompts)); unset by `ge deactivate`. |
 | `NO_COLOR` / `GE_NO_COLOR` | Disable ANSI colors. |
@@ -800,7 +848,8 @@ The repository contains:
 - `ci.yml`: unit tests on Linux/macOS/Windows and Python 3.11–3.13, lint, build,
   real toolchain integration tests on Linux and platform smoke tests on
   macOS/Windows, plus the standalone installer: on all three operating systems
-  against the freshly built wheel, and inside a `debian:bookworm-slim`
+  against the freshly built wheel (followed by `ge update --force` and
+  `ge uninstall --purge` on that install), and inside a `debian:bookworm-slim`
   container that has no Python at all against the real latest release.
 - `release.yml`: on a `v*` tag, builds an sdist and wheel, verifies the wheel,
   creates a **GitHub Release** with the artifacts, `install.sh`/`install.ps1`
@@ -861,7 +910,8 @@ src/gcc_env/
 ├── bundle.py        # relocatable bundling: dependency closure, RPATH rewrite
 ├── cmake.py         # CMake toolchain generation
 ├── clean.py         # ge clean: reclaim caches and orphaned interpreters
-└── pack.py          # ge pack / ge import: offline bundles, manifest, archive
+├── pack.py          # ge pack / ge import: offline bundles, manifest, archive
+└── selfmanage.py    # ge update / ge uninstall: install-method detection, wheel update, removal
 ```
 
 ## Limitations

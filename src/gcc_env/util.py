@@ -21,6 +21,7 @@ import zipfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TextIO
+from urllib.parse import urlsplit
 
 from .errors import CommandError, DownloadError, EnvError
 
@@ -586,6 +587,29 @@ def _discard(path: Path) -> None:
         path.unlink()
     except OSError:
         pass
+
+
+def check_url_scheme(url: str, label: str) -> None:
+    """Refuse a non-HTTPS download *url* unless ``GE_ALLOW_INSECURE_BOOTSTRAP_URL`` allows it.
+
+    Shared by the bootstrap downloads and the ``ge update`` wheel, so every
+    override URL ge fetches follows one rule (and prints one warning).
+    """
+    scheme = urlsplit(url).scheme.lower()
+    if scheme == "https":
+        return
+    allowed = (os.environ.get("GE_ALLOW_INSECURE_BOOTSTRAP_URL") or "").lower()
+    if allowed in {"1", "true", "yes"}:
+        warn(
+            f"allowing non-HTTPS {label} download URL ({scheme or 'no scheme'}) because "
+            "GE_ALLOW_INSECURE_BOOTSTRAP_URL is set"
+        )
+        return
+    raise DownloadError(
+        f"refusing to download {label} from a non-HTTPS URL: {url}",
+        hint="Use an https:// URL, or set GE_ALLOW_INSECURE_BOOTSTRAP_URL=1 "
+        "on an isolated network.",
+    )
 
 
 def ssl_context(*, verify: bool = True, ca_bundle: str | None = None) -> ssl.SSLContext | None:

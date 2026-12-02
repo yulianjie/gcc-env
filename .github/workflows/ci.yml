@@ -172,6 +172,37 @@ jobs:
             Write-Error "the second run did not reuse the runtime: $again"
             exit 1
           }
+      # The installed ge can update and remove itself: update --force
+      # reinstalls the same wheel through the standalone path, and uninstall
+      # --purge must take the launcher and GE_ROOT with it. On Windows the
+      # running launcher and interpreter are deleted by a helper about two
+      # seconds after ge exits, hence the wait.
+      - name: ge update and ge uninstall work on the real install
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export GE_WHEEL="$(ls dist/*.whl | head -n 1)"
+          "$GE_INSTALL_DIR/ge" update --force
+          "$GE_INSTALL_DIR/ge" --version
+          grep -q '"version"' "$GE_ROOT/standalone/install.json"
+          "$GE_INSTALL_DIR/ge" uninstall --yes --purge
+          test ! -e "$GE_INSTALL_DIR/ge"
+          test ! -e "$GE_ROOT"
+      - name: ge update and ge uninstall work on the real install
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:GE_WHEEL = (Get-ChildItem dist/*.whl | Select-Object -First 1).FullName
+          & "$env:GE_INSTALL_DIR\ge.exe" update --force
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:GE_INSTALL_DIR\ge.exe" uninstall --yes --purge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($i in 1..20) {
+            if (-not (Test-Path "$env:GE_INSTALL_DIR\ge.exe") -and -not (Test-Path "$env:GE_ROOT")) { exit 0 }
+            Start-Sleep -Seconds 1
+          }
+          Write-Error "ge uninstall left files behind: $(Get-ChildItem -Recurse $env:GE_ROOT, $env:GE_INSTALL_DIR -ErrorAction SilentlyContinue | ForEach-Object FullName)"
+          exit 1
 
   standalone-no-python:
     name: standalone installer on a machine without Python

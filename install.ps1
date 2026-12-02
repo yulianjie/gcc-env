@@ -25,8 +25,8 @@
 #   GE_FORCE=1                            Replace a launcher that this installer did not create
 #
 # Local files (GE_WHEEL, GE_PYTHON_ARCHIVE) are trusted as they are; the
-# matching *_SHA256 variable verifies them when set.  Upgrade by running the
-# installer again; uninstall by removing GE_STANDALONE_DIR and the launcher.
+# matching *_SHA256 variable verifies them when set.  Upgrade with 'ge update'
+# (or by running the installer again); uninstall with 'ge uninstall'.
 # Archives are still verified against their SHA-256 digests when TLS
 # verification is skipped; only the identity of the server is then unproven.
 #
@@ -451,7 +451,7 @@ if (-not ((Test-OnPath $env:Path $InstallDir) -or (Test-OnPath $userPath $Instal
 	Warn "$InstallDir is not on PATH"
 	Hint "add it for future sessions:  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';$InstallDir', 'User')"
 }
-Info "next: ge setup   (upgrade: run this installer again; uninstall: Remove-Item -Recurse -Force '$StandaloneDir', '$launcher')"
+Info "next: ge setup   (upgrade: ge update, or run this installer again; uninstall: ge uninstall)"
 
 }
 finally {

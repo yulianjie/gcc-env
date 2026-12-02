@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -463,8 +464,52 @@ def test_standalone_installer_end_to_end(tmp_path: Path) -> None:
         assert again.returncode == 0, f"stdout:\n{again.stdout}\nstderr:\n{again.stderr}"
         assert "using the existing CPython runtime" in again.stdout + again.stderr
         assert "downloading" not in again.stdout + again.stderr
+
+        # The installed ge updates itself: with GE_WHEEL naming the same wheel,
+        # --force reinstalls it through the standalone path and rewrites the receipt.
+        updated = _run_ge(launcher, env, "update", "--force")
+        assert "reinstalled" in updated or "updated" in updated, updated
+        receipt = json.loads((root / "standalone" / "install.json").read_text(encoding="utf-8"))
+        assert receipt["version"] == __version__
+        assert json.loads(_run_ge(launcher, env, "version", "--json"))["version"] == __version__
+
+        # ...and removes itself together with GE_ROOT. The shell hook is
+        # pointed at a scratch profile so the test never edits the real ones;
+        # Windows deletes the running launcher and interpreter about two
+        # seconds after ge exits.
+        scratch_profile = tmp_path / "profile.ps1"
+        scratch_profile.write_text(
+            "# >>> gcc-env shell integration >>>\n# <<< gcc-env shell integration <<<\n",
+            encoding="utf-8",
+        )
+        removed = _run_ge(
+            launcher, env, "uninstall", "--yes", "--purge", "--profile", str(scratch_profile)
+        )
+        assert "uninstalled gcc-env" in removed, removed
+        assert "gcc-env shell integration" not in scratch_profile.read_text(encoding="utf-8")
+        deadline = time.monotonic() + 30
+        while launcher.exists() or root.exists():
+            if time.monotonic() > deadline or sys.platform != "win32":
+                left = f"launcher={launcher.exists()} root={root.exists()}"
+                raise AssertionError(f"ge uninstall left files behind ({left})\n{removed}")
+            time.sleep(1)
     finally:
         from gcc_env.util import rmtree
 
         rmtree(root)
         rmtree(install_dir)
+
+
+def _run_ge(launcher: Path, env: dict[str, str], *args: str) -> str:
+    """Run the installed launcher; return its stdout and stderr together."""
+    result = subprocess.run(
+        [str(launcher), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=600,
+        cwd=str(launcher.parent),
+    )
+    assert result.returncode == 0, f"ge {' '.join(args)} failed:\n{result.stdout}\n{result.stderr}"
+    return result.stdout + result.stderr

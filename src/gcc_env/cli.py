@@ -24,12 +24,16 @@ from .errors import GeError, UsageError
 from .pack import import_bundle, pack
 from .platforms import KNOWN_SUBDIRS
 from .runtime import doctor as run_doctor
+from .selfmanage import SOURCE, detect_install_method
+from .selfmanage import uninstall as uninstall_self
+from .selfmanage import update as update_self
 from .shellinit import install_all as install_shell_hook
 from .shellinit import render as render_shell_hook
 from .shellinit import uninstall_all as uninstall_shell_hook
 from .state import current_session, ensure_session, pop_state, save_snapshot
 from .util import (
     configure_streams,
+    confirm,
     detect_shell,
     error,
     format_bytes,
@@ -74,6 +78,8 @@ examples:
   ge bundle ./app --dest ./dist   copy runtime libraries for shipping
   ge pack --platform linux-64     download a Linux toolchain archive for offline use
   ge import gcc-14-linux-64.tar.gz  install such an archive without network access
+  ge update                        upgrade gcc-env itself (any install method)
+  ge uninstall --purge             remove gcc-env, its shell hook and ~/.ge
 
 Run 'ge <command> --help' for command-specific help.
 """
@@ -349,6 +355,56 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("version", help="print the gcc-env version")
     p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser(
+        "update",
+        aliases=["upgrade"],
+        help="update gcc-env itself to the latest release",
+        description=(
+            "Update gcc-env in place, whichever way it was installed. A "
+            "standalone install (install.sh / install.ps1) downloads the "
+            "release wheel named by the release's SHA256SUMS, verifies the "
+            "digest and installs it into the private runtime; uv tool, pipx "
+            "and pip installs are upgraded through the tool that owns them. "
+            "Environments and configuration under GE_ROOT are never touched."
+        ),
+    )
+    p.add_argument(
+        "version",
+        nargs="?",
+        metavar="VERSION",
+        help="install that release instead of the latest one (0.3.3 or v0.3.3)",
+    )
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="only report whether another release is available; install nothing "
+        "(exit status 1 when one is)",
+    )
+    p.add_argument("--force", action="store_true", help="reinstall even if it is installed")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser(
+        "uninstall",
+        help="remove gcc-env itself and its shell integration",
+        description=(
+            "Remove the gcc-env program (launcher and package or runtime, "
+            "whichever install method put it there) and the shell hook from "
+            "every profile. Environments, caches and config.toml under "
+            "GE_ROOT are kept unless --purge is given."
+        ),
+    )
+    p.add_argument("--yes", "-y", action="store_true", help="do not ask for confirmation")
+    p.add_argument(
+        "--purge",
+        action="store_true",
+        help="also delete every environment, cache and config.toml under GE_ROOT",
+    )
+    p.add_argument(
+        "--profile",
+        type=Path,
+        help="remove the shell hook only from this profile (default: every default profile)",
+    )
 
     # Compiler subcommands are handled by a small dedicated parser in
     # _compiler_command(); these entries exist for discovery in --help.
@@ -1042,6 +1098,90 @@ def cmd_version(args, config: Config, manager: EnvManager) -> int:
     return 0
 
 
+def _require_installed(method) -> None:
+    if method.kind == SOURCE:
+        raise UsageError(
+            "this ge runs from a source checkout, so there is no installation to manage",
+            hint="Update or delete the checkout instead of using 'ge update'/'ge uninstall'.",
+        )
+
+
+def cmd_update(args, config: Config, manager: EnvManager) -> int:
+    # uv is only looked up (never downloaded) to tell a uv tool install apart.
+    uv = Bootstrap(config).locate("uv")
+    method = detect_install_method(uv=uv)
+    _require_installed(method)
+    result = update_self(
+        config,
+        version=args.version,
+        check=args.check,
+        force=args.force,
+        method=method,
+        uv=uv,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif args.check:
+        if result["update_available"]:
+            command = f"ge update {args.version}" if args.version else "ge update"
+            hint(f"Run '{command}' to install it.")
+    else:
+        installed = result.get("installed")
+        current = result["current"]
+        if installed and installed != current:
+            success(f"updated gcc-env {current} -> {installed}")
+        elif installed:
+            success(f"reinstalled gcc-env {installed}")
+        else:
+            success(f"gcc-env {current} is installed")
+        hint("Running ge processes keep the previous version until they exit.")
+    return 1 if args.check and result["update_available"] else 0
+
+
+def cmd_uninstall(args, config: Config, manager: EnvManager) -> int:
+    uv = Bootstrap(config).locate("uv")
+    method = detect_install_method(uv=uv)
+    _require_installed(method)
+    if not args.yes:
+        stdin = sys.stdin
+        if stdin is None or not stdin.isatty():
+            raise UsageError(
+                "refusing to uninstall gcc-env in a non-interactive session",
+                hint="Pass --yes to skip the confirmation.",
+            )
+        prompt = (
+            f"Uninstall gcc-env {__version__} ({method.label}) and remove its shell integration?"
+        )
+        if args.purge:
+            count = len(manager.list())
+            plural = "s" if count != 1 else ""
+            prompt = (
+                f"Uninstall gcc-env {__version__} ({method.label}), remove its shell "
+                f"integration, and delete {count} environment{plural}, every cache and "
+                f"config.toml under {config.root}?"
+            )
+        if not confirm(prompt):
+            info("cancelled")
+            return 0
+    result = uninstall_self(config, purge=args.purge, profile=args.profile, method=method, uv=uv)
+    success(f"uninstalled gcc-env {__version__} ({method.label})")
+    for note in result["kept"]:
+        info(note)
+    if result["leftover"]:
+        info(
+            f"left behind in {config.root} (not created by gcc-env): "
+            + ", ".join(result["leftover"])
+        )
+    if not args.purge and config.root.is_dir():
+        hint(
+            f"environments and caches under {config.root} were kept; "
+            "delete that directory by hand to reclaim the space"
+        )
+    if result["profiles"]:
+        hint("open shells keep their ge() shell function until they are restarted")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Manual parsers for compiler and run commands
 # ---------------------------------------------------------------------------
@@ -1275,6 +1415,9 @@ def main(argv: list[str] | None = None) -> int:
         "unpack": cmd_import,
         "config": cmd_config,
         "version": cmd_version,
+        "update": cmd_update,
+        "upgrade": cmd_update,
+        "uninstall": cmd_uninstall,
     }
 
     def dispatch_command() -> int:

@@ -95,9 +95,8 @@ ge setup
 从 `https://github.com/yulianjie/gcc-env/releases/download/v<version>/` 提供
 它们，而不必使用 `main` 分支。
 
-再次运行安装器会原地升级（同一钉住版本的运行时会被复用，旧版本会被删除）。
-卸载：`rm -rf ~/.ge/standalone ~/.local/bin/ge`，Windows 上为
-`Remove-Item -Recurse -Force "$env:USERPROFILE\.ge\standalone", "$env:USERPROFILE\.local\bin\ge.exe"`。
+再次运行安装器会原地升级（同一钉住版本的运行时会被复用，旧版本会被删除）；
+`ge update` 不用脚本也能做到同样的事（见[更新与卸载](#更新与卸载)）。
 安装器不接受参数（它被管道送入 `sh`/`iex`），因此通过环境变量配置：
 
 - `GE_VERSION` — 要安装的发行版：`latest`（默认）、`0.3.3` 或 `v0.3.3`。
@@ -148,6 +147,42 @@ uv tool install ./gcc_env-<version>-py3-none-any.whl
 ge --version
 ge bootstrap
 ```
+
+### 更新与卸载
+
+`ge` 能管理自己的安装，无论它是通过上面哪种方式来到这台机器的。它会根据正在
+运行的 `ge` 所在的位置判断安装方式，因此同样的两个命令在任何情况下都适用：
+
+```console
+ge update              # 把 gcc-env 本身升级到最新的 GitHub Release
+ge update --check      # 只报告；有新版本时退出状态为 1
+ge update 0.3.3        # 安装（或降级到）这个版本
+ge uninstall           # 删除启动器、包和 shell hook
+ge uninstall --purge   # ……连同所有环境、缓存和 config.toml
+```
+
+- **独立安装**的更新方式与安装器一致：由 Release 的 `SHA256SUMS` 指明 wheel 及其
+  摘要，下载 wheel（摘要匹配时直接复用 `~/.ge/cache/downloads` 中的副本），
+  校验后用它自带的 pip 装进私有运行时。`GE_WHEEL`、`GE_WHEEL_URL` 和
+  `GE_WHEEL_SHA256` 在这里的作用与在安装器中完全相同（本地 wheel、镜像）。
+  `~/.ge` 下的其他内容一律不动，钉住的 CPython 运行时也保持不变。
+- **uv tool**、**pipx** 和 **pip** 安装交给各自的管理工具：`uv tool upgrade gcc-env`
+  （指定版本时为 `uv tool install --force gcc-env==X`）、`pipx upgrade gcc-env`
+  和 `python -m pip install --upgrade gcc-env`。`ge` 会先查询最新版本，因此已经
+  是最新的安装根本不会运行任何包管理器；如果查询本身失败（例如无法访问
+  GitHub），包管理器仍会自行尝试。
+- `ge update` 从不触碰环境和配置，更新后 profile 中的 shell hook 也无需改动
+  （它在每次 shell 启动时向 `ge shell-init` 获取当前代码）。正在运行的 `ge`
+  进程在退出前继续使用旧版本。
+- `ge uninstall` 会要求确认（脚本中用 `--yes`；非交互式会话下不加 `--yes` 会报错，
+  exit 2）。它先从 `ge shell-init --install` 编辑过的每个 profile 中删除
+  `gcc-env` 块（或只从 `--profile PATH` 指定的自定义 profile 中删除），再删除程序本身。除非给出 `--purge`，否则 `~/.ge` 下的环境、
+  缓存和 `config.toml` 都会保留；`--purge` 只删除 `ge` 在其中创建的内容（如果
+  `GE_ROOT` 里还有其他文件，它们会留下；配置在 `GE_ROOT` 之外的 micromamba root
+  也从不删除）。之后请重启已打开的 shell：它们仍带着 `ge()` shell 函数。
+- Windows 会锁定正在运行的程序的文件，因此独立安装的 `ge` 无法在运行期间删除
+  自己的解释器或启动器；`ge uninstall` 会把它们交给一个 PowerShell，在 `ge`
+  退出约两秒后删除，并明确告知这一点。
 
 ### Bootstrap 下载是钉住版本并校验的
 
@@ -271,6 +306,8 @@ ge c++ --print-command -- -std=c++20 main.cpp -o app
 | `ge toolchain [NAME]` | 生成 CMake toolchain 文件（`--output`、`--print` 输出到 stdout、`--runtime`）。 |
 | `ge config` | 显示生效的默认值、超时、bootstrap 钉住版本/覆盖项、channel 和路径（`--json`）。 |
 | `ge version` | 打印 gcc-env 版本（`--json`）。 |
+| `ge update [VERSION]` / `ge upgrade` | 按安装方式更新 gcc-env 本身：独立安装把校验过的 Release wheel 装进自己的运行时，uv tool/pipx/pip 安装交给对应的包管理器；从不触碰环境（`--check` 只报告且有新版本时退出 1，`--force` 重新安装，`--json`）。 |
+| `ge uninstall` | 删除 gcc-env 本身，并从每个 profile 移除其 shell hook（或只用 `--profile PATH` 指定的那个）；`GE_ROOT` 下的环境和缓存默认保留，`--purge` 才删除（`--yes` 跳过确认）。 |
 
 详情请用 `ge COMMAND --help`。有几点值得单独说明：
 
@@ -544,6 +581,8 @@ ssl_verify = true       # false 跳过 TLS 证书校验（GE_SSL_VERIFY）
 | `GE_ALLOW_INSECURE_BOOTSTRAP_URL` | 设为 `1` 允许非 `https://` 的 bootstrap URL（仅限隔离网络）。 |
 | `GE_SSL_VERIFY` | 设为 `false` 关闭 ge、uv 和 micromamba 的 TLS 证书校验（仅限隔离网络；也可用 `[defaults].ssl_verify`）。 |
 | `GE_CA_BUNDLE` | 所有 HTTPS 请求信任的 PEM 证书包，替代系统证书库（也可用 `[defaults].ca_bundle`）。 |
+| `GE_WHEEL` | 独立安装：`ge update` 安装这个本地 wheel，而不是下载最新 Release（设置了 `GE_WHEEL_SHA256` 时会校验）；安装器同样接受它。 |
+| `GE_WHEEL_URL` / `GE_WHEEL_SHA256` | 独立安装：`ge update`（或安装器）从这个镜像 URL 获取 wheel；该 URL 必须同时提供 `GE_WHEEL_SHA256`。 |
 | `GE_NO_AUTO_ACTIVATE` | 在某个 shell 中设为 `1`，跳过该 shell 的全局自动激活。 |
 | `GE_PROMPT_MODIFIER` | `ge activate` 导出的 `"(name) "`，供提示符框架使用（见[全局激活与提示符](#全局激活与提示符)）；`ge deactivate` 会取消。 |
 | `NO_COLOR` / `GE_NO_COLOR` | 禁用 ANSI 颜色。 |
@@ -723,7 +762,8 @@ SHA-256 反映的是打包时通过 HTTPS 下载到的内容，并在导入时�
 
 - `ci.yml`：Linux/macOS/Windows 单元测试、Python 3.11–3.13、lint、构建，
   Linux 真实工具链集成测试、macOS/Windows 平台 smoke test，以及独立安装器：
-  在三个操作系统上针对刚构建的 wheel 运行，并在一个完全没有 Python 的
+  在三个操作系统上针对刚构建的 wheel 运行（随后在该安装上执行
+  `ge update --force` 和 `ge uninstall --purge`），并在一个完全没有 Python 的
   `debian:bookworm-slim` 容器里针对真实的最新 Release 运行。
 - `release.yml`：推送 `v*` tag 后构建 sdist/wheel、校验 wheel、创建带产物、
   `install.sh`/`install.ps1` 和 SHA-256 校验和的 **GitHub Release**，针对这个
@@ -780,7 +820,8 @@ src/gcc_env/
 ├── bundle.py        # 可重定位打包：依赖闭包、RPATH 改写
 ├── cmake.py         # CMake toolchain 生成
 ├── clean.py         # ge clean：回收缓存与孤立解释器
-└── pack.py          # ge pack / ge import：离线 bundle、清单、压缩包
+├── pack.py          # ge pack / ge import：离线 bundle、清单、压缩包
+└── selfmanage.py    # ge update / ge uninstall：安装方式检测、wheel 更新、移除
 ```
 
 ## 限制
