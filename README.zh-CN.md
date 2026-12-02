@@ -99,7 +99,7 @@ ge setup
 `ge update` 不用脚本也能做到同样的事（见[更新与卸载](#更新与卸载)）。
 安装器不接受参数（它被管道送入 `sh`/`iex`），因此通过环境变量配置：
 
-- `GE_VERSION` — 要安装的发行版：`latest`（默认）、`0.3.3` 或 `v0.3.3`。
+- `GE_VERSION` — 要安装的发行版：`latest`（默认）、`0.5.0` 或 `v0.5.0`。
 - `GE_INSTALL_DIR` — 启动器的位置（`~/.local/bin`，或 `$XDG_BIN_HOME`）。
 - `GE_STANDALONE_DIR` — 运行时的位置（`$GE_ROOT/standalone`）。
 - `GE_WHEEL` — 安装这个本地 wheel，而不是下载。
@@ -829,6 +829,8 @@ src/gcc_env/
 - 每个环境拥有完整工具链前缀，这是刻意隔离，不是轻量级多路复用；包缓存共享。
 - `~/.ge/standalone` 下的独立运行时仅供 `ge` 自己使用：`ge create` 仍会把 venv
   的 CPython 下载到 `~/.ge/python`，因此独立安装会多占一个约 30 MB 的解释器。
+  `ge update` 只替换该运行时里的 gcc-env 包，安装时钉住的 CPython 保持不变；
+  要换用更新的运行时版本，请重新运行安装器。
 - Python venv 可选（`--no-python`），但 `ge doctor` 的工具检查和 CMake/Ninja
   便利依赖它。
 - 静态 libstdc++ 非常适合可执行程序，但共享库/插件边界可能更适合

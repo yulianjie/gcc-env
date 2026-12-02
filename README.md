@@ -111,7 +111,7 @@ reused, older ones are removed); `ge update` does the same without the script
 takes no arguments (it is piped into `sh`/`iex`), so it is configured through
 environment variables:
 
-- `GE_VERSION` — the release to install: `latest` (default), `0.3.3`, or `v0.3.3`.
+- `GE_VERSION` — the release to install: `latest` (default), `0.5.0`, or `v0.5.0`.
 - `GE_INSTALL_DIR` — where the launcher goes (`~/.local/bin`, or `$XDG_BIN_HOME`).
 - `GE_STANDALONE_DIR` — where the runtime lives (`$GE_ROOT/standalone`).
 - `GE_WHEEL` — install this local wheel instead of downloading one.
@@ -920,7 +920,9 @@ src/gcc_env/
   not a lightweight multiplexer. Package caches are shared.
 - The standalone runtime under `~/.ge/standalone` is private to `ge`:
   `ge create` still downloads the venv's CPython into `~/.ge/python`, so a
-  standalone install costs one extra ~30 MB interpreter.
+  standalone install costs one extra ~30 MB interpreter. `ge update` replaces
+  the gcc-env package inside that runtime but keeps the pinned CPython it was
+  installed with; run the installer again to move to a newer runtime pin.
 - The Python venv is optional (`--no-python`), but `ge doctor` tool checks and
   `ge toolchain` CMake/Ninja convenience depend on it.
 - A statically linked libstdc++ is excellent for executables, but shared
