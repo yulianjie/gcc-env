@@ -4,7 +4,9 @@ Both engines come from *pinned* upstream releases and every archive is checked
 against a SHA-256 digest before anything is extracted, so a truncated or tampered
 download never reaches ``~/.ge/bin``.  ``GE_*_URL`` and ``GE_*_VERSION`` overrides
 are honoured only together with a ``GE_*_SHA256`` (for mirrors and air-gapped
-networks), and a non-HTTPS URL is refused unless explicitly allowed.
+networks), and a non-HTTPS URL is refused unless explicitly allowed.  TLS
+verification follows ``Config.ssl_verify``/``Config.ca_bundle`` (``GE_SSL_VERIFY``
+and ``GE_CA_BUNDLE``), so a mirror behind a self-signed certificate works too.
 """
 
 from __future__ import annotations
@@ -88,6 +90,8 @@ _OVERRIDE_VARS = (
     "GE_MICROMAMBA_VERSION",
     "GE_MICROMAMBA_SHA256",
     "GE_ALLOW_INSECURE_BOOTSTRAP_URL",
+    "GE_SSL_VERIFY",
+    "GE_CA_BUNDLE",
 )
 _MISSING_HINTS = {
     "uv": "Install uv from https://docs.astral.sh/uv/ or run 'ge setup'.",
@@ -367,7 +371,14 @@ class Bootstrap:
     def _fetch_and_install(self, tool: str) -> Path:
         plan = self.plan(tool)
         info(f"downloading {tool} {plan.version} for {self.platform.label}...")
-        download(plan.url, plan.archive, label=tool, timeout=self.config.download_timeout)
+        download(
+            plan.url,
+            plan.archive,
+            label=tool,
+            timeout=self.config.download_timeout,
+            ssl_verify=self.config.ssl_verify,
+            ca_bundle=self.config.ca_bundle,
+        )
         self._verify_checksum(plan)
         destination = self._binary_path(tool)
         with tempfile.TemporaryDirectory(dir=self.config.downloads_dir) as temp:

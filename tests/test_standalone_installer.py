@@ -58,6 +58,8 @@ INSTALLER_VARIABLES = {
     "GE_PYTHON_URL",
     "GE_PYTHON_SHA256",
     "GE_ALLOW_INSECURE_BOOTSTRAP_URL",
+    "GE_SSL_VERIFY",
+    "GE_CA_BUNDLE",
     "GE_FORCE",
 }
 
@@ -225,6 +227,32 @@ def test_installers_refuse_to_silently_overwrite_foreign_launchers() -> None:
     for path in (INSTALL_SH, INSTALL_PS1):
         text = _read(path)
         assert "GE_FORCE" in text and "was not created by this installer" in text, path.name
+
+
+def test_installers_relax_tls_only_on_request() -> None:
+    sh, ps1 = _read(INSTALL_SH), _read(INSTALL_PS1)
+    for text in (sh, ps1):
+        # Anything but an explicit true/false is refused rather than guessed,
+        # and the opt-out is announced instead of happening silently.
+        assert "GE_SSL_VERIFY must be true or false" in text
+        assert "TLS certificate verification is disabled" in text
+        assert "GE_CA_BUNDLE is ignored because GE_SSL_VERIFY=false" in text
+        assert "GE_CA_BUNDLE is not a file" in text
+    # The opt-out reaches whichever download tool the POSIX installer uses.
+    assert " -k" in sh and "--cacert" in sh
+    assert "--no-check-certificate" in sh and "--ca-certificate" in sh
+    # .NET calls the certificate validation callback on a worker thread where
+    # no PowerShell script can run, so the policy is a compiled helper.  Windows
+    # PowerShell 5.1 reads it through ServicePointManager; PowerShell 7 ignores
+    # that callback, so the installer hands it to an HttpClient of its own.  The
+    # chain is rebuilt with the bundle and its trust anchor is checked by thumb-
+    # print, so an unrelated bundle admits nothing.
+    assert "Add-Type" in ps1 and "RemoteCertificateValidationCallback" in ps1
+    assert "ServerCertificateValidationCallback" in ps1 and "SocketsHttpHandler" in ps1
+    assert "AllowUnknownCertificateAuthority" in ps1 and "Thumbprint" in ps1
+    # The SHA-256 verification stays in place on that path.
+    assert "only the identity of the server is then unproven" in ps1
+    assert "only the server's identity goes unproven" in sh
 
 
 def test_launchers_isolate_the_interpreter_from_the_environment() -> None:

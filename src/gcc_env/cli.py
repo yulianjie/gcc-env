@@ -854,6 +854,8 @@ _CONFIG_ENV_VARS = (
     "GE_UV_SHA256",
     "GE_MICROMAMBA_SHA256",
     "GE_ALLOW_INSECURE_BOOTSTRAP_URL",
+    "GE_SSL_VERIFY",
+    "GE_CA_BUNDLE",
     "GE_DOWNLOAD_TIMEOUT",
     "GE_SOLVE_TIMEOUT",
     "GE_VENV_TIMEOUT",
@@ -885,6 +887,8 @@ def cmd_config(args, config: Config, manager: EnvManager) -> int:
     print(f"download timeout : {data['download_timeout']:g} s")
     print(f"solve timeout    : {data['solve_timeout']:g} s")
     print(f"venv timeout     : {data['venv_timeout']:g} s")
+    print(f"tls verify       : {'on' if data['ssl_verify'] else 'off (insecure)'}")
+    print(f"ca bundle        : {data['ca_bundle'] or '-'}")
     print()
     bootstrap = data["bootstrap"]
     uv_sha = _short_sha256(bootstrap["uv_sha256"])

@@ -329,7 +329,9 @@ def test_config_example_uses_only_keys_config_load_reads(readme: Path) -> None:
     config_source = (SRC / "config.py").read_text(encoding="utf-8")
     allowed = {field.name for field in dataclasses.fields(Defaults)}
     allowed |= set(re.findall(r'section\.get\("(\w+)"', config_source))
-    allowed |= set(re.findall(r'_timeout\(\s*section,\s*"(\w+)"', config_source))
+    # Keys read through the typed readers: _timeout(section, "key", ...) and
+    # _boolean(section, "key", ...).
+    allowed |= set(re.findall(r'_(?:timeout|boolean)\(\s*section,\s*"(\w+)"', config_source))
     assert set(example) <= allowed, "config.toml example has keys Config.load ignores"
     assert {"download_timeout", "solve_timeout", "venv_timeout"} <= set(example)
 

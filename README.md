@@ -116,6 +116,9 @@ configured through environment variables:
 - `GE_PYTHON_URL` + `GE_PYTHON_SHA256` — fetch CPython from a mirror.
 - `GE_ALLOW_INSECURE_BOOTSTRAP_URL` — `1` allows non-`https://` override URLs
   (isolated networks only).
+- `GE_SSL_VERIFY` — `false` skips TLS certificate verification for every
+  download (mirrors behind self-signed certificates; isolated networks only).
+- `GE_CA_BUNDLE` — trust this PEM bundle instead of the system store.
 - `GE_FORCE` — `1` replaces a `ge` launcher that this installer did not create
   (for example one from `uv tool install`).
 
@@ -163,7 +166,12 @@ tampered download is deleted. To use a mirror or another release, set
 with** the matching `GE_UV_SHA256`/`GE_MICROMAMBA_SHA256`: an override without
 a checksum is refused before any network access. Non-`https://` URLs are
 refused as well unless `GE_ALLOW_INSECURE_BOOTSTRAP_URL=1` (isolated networks
-only). `ge config` shows the effective pins, checksums, and overrides.
+only). TLS certificates are verified on every HTTPS request `ge` makes or
+delegates — its own downloads, uv's PyPI and managed-Python downloads and
+micromamba's conda-forge downloads; a mirror behind a self-signed certificate
+is served by `GE_CA_BUNDLE` or `GE_SSL_VERIFY=false` (see
+[Self-signed certificates](#self-signed-certificates-intranets-and-tls-inspecting-proxies)).
+`ge config` shows the effective pins, checksums, and overrides.
 
 ## Quick start
 
@@ -534,6 +542,7 @@ mamba_root = "~/.ge/mamba"  # default: <GE_ROOT>/mamba
 download_timeout = 60   # bootstrap downloads (GE_DOWNLOAD_TIMEOUT)
 solve_timeout = 3600    # conda solve; `ge create` holds the lock meanwhile (GE_SOLVE_TIMEOUT)
 venv_timeout = 900      # each uv venv / uv pip install step (GE_VENV_TIMEOUT)
+ssl_verify = true       # false skips TLS certificate verification (GE_SSL_VERIFY)
 ```
 
 Common environment variables (they override `config.toml`):
@@ -552,6 +561,8 @@ Common environment variables (they override `config.toml`):
 | `GE_UV_VERSION`, `GE_MICROMAMBA_VERSION` | Override the pinned bootstrap version; requires the matching `*_SHA256`. |
 | `GE_UV_SHA256`, `GE_MICROMAMBA_SHA256` | Expected SHA-256 of the bootstrap archive (64 hex digits; a `sha256:` prefix is accepted). |
 | `GE_ALLOW_INSECURE_BOOTSTRAP_URL` | `1` allows non-`https://` bootstrap URLs (isolated networks only). |
+| `GE_SSL_VERIFY` | `false` disables TLS certificate verification for ge, uv and micromamba (isolated networks only; also `[defaults].ssl_verify`). |
+| `GE_CA_BUNDLE` | PEM bundle trusted instead of the system store for every HTTPS request (also `[defaults].ca_bundle`). |
 | `GE_NO_AUTO_ACTIVATE` | Set to `1` in a shell to skip global auto-activation there. |
 | `GE_PROMPT_MODIFIER` | Exported by `ge activate` as `"(name) "` for prompt frameworks (see [Global activation and prompts](#global-activation-and-prompts)); unset by `ge deactivate`. |
 | `NO_COLOR` / `GE_NO_COLOR` | Disable ANSI colors. |
@@ -577,6 +588,38 @@ explicitly:
 ```console
 GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge create gcc13
 ```
+
+### Self-signed certificates (intranets and TLS-inspecting proxies)
+
+Every HTTPS request `ge` makes or delegates verifies the server's certificate:
+its own bootstrap downloads, uv's PyPI and managed-Python downloads,
+micromamba's conda-forge downloads, and the standalone installers. On a network
+whose proxy or mirror presents a self-signed or privately issued certificate,
+either trust the issuer — the preferred fix, since everything stays verified:
+
+```console
+GE_CA_BUNDLE=/etc/corp-ca/ca-bundle.pem ge setup
+```
+
+or, on an isolated network only, skip verification altogether:
+
+```console
+GE_SSL_VERIFY=false ge setup
+```
+
+Both apply to uv and micromamba automatically: `ge` exports `UV_INSECURE_HOST=*`
+or `SSL_CERT_FILE` for uv and `MAMBA_SSL_VERIFY=false` or the bundle path for
+micromamba, which `--no-rc` does not silence. They persist in `config.toml`
+(`ca_bundle = "/etc/corp-ca/ca-bundle.pem"`, `ssl_verify = false`) for `ge`,
+the installers read the same variables, and `ge config` prints the policy under
+`tls verify` / `ca bundle`. A warning is printed whenever verification is off.
+The pinned SHA-256 digests still protect the bootstrap archives when TLS is not
+verified; only the identity of the server is then unproven. The bundle is the
+whole trust store for ge, uv, micromamba, curl and wget, so include public roots
+in it if the machine also reaches PyPI or conda-forge directly (the Windows
+installer adds it to the system store instead). Note that uv never consults the
+operating system's trust store by default (`UV_SYSTEM_CERTS=true` opts in), so a
+CA installed there is not enough for `uv pip install`.
 
 ## Platform notes
 

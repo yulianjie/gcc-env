@@ -10,6 +10,10 @@ from pathlib import Path
 
 from .errors import UsageError
 from .platforms import Platform, current_platform
+from .util import warn
+
+_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
 
 
 @dataclass
@@ -60,6 +64,49 @@ def _timeout(section: dict, key: str, env_name: str, default: float) -> float:
     return value
 
 
+def _boolean(section: dict, key: str, env_name: str) -> bool:
+    """Read one boolean (env var wins over ``[defaults]``); anything but true/false is an error."""
+    raw = os.environ.get(env_name)
+    if raw is None or not raw.strip():
+        raw = section.get(key, True)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in _TRUTHY:
+            return True
+        if value in _FALSY:
+            return False
+    raise UsageError(
+        f"{key} must be true or false, got {raw!r}",
+        hint=f"Check [defaults].{key} in config.toml or the {env_name} variable.",
+    )
+
+
+def _ca_bundle(section: dict) -> str | None:
+    """The PEM bundle to trust instead of the system store, or None (system store).
+
+    Resolved to an absolute path and checked for existence here, so a typo is
+    reported before any network access instead of as a confusing TLS error.
+    """
+    raw = (os.environ.get("GE_CA_BUNDLE") or "").strip() or section.get("ca_bundle")
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise UsageError(
+            "[defaults].ca_bundle in config.toml must be a path to a PEM file",
+            hint="Alternatively set GE_CA_BUNDLE=/path/to/ca.pem.",
+        )
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        raise UsageError(
+            f"ca_bundle does not point to a file: {raw!r}",
+            hint="GE_CA_BUNDLE / [defaults].ca_bundle must be a PEM file holding the "
+            "CA certificates to trust.",
+        )
+    return str(path.resolve())
+
+
 @dataclass
 class Config:
     root: Path
@@ -68,6 +115,12 @@ class Config:
     channels: tuple[str, ...] = ("conda-forge",)
     mamba_root: Path | None = None
     download_timeout: float = 60.0
+    # TLS policy shared by every HTTPS request ge makes or delegates to uv and
+    # micromamba: False skips certificate verification (isolated networks with
+    # self-signed certificates), ca_bundle trusts that PEM file instead of the
+    # system store.
+    ssl_verify: bool = True
+    ca_bundle: str | None = None
     conda_packages: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -220,6 +273,14 @@ class Config:
             section, "solve_timeout", "GE_SOLVE_TIMEOUT", defaults.solve_timeout
         )
         venv_timeout = _timeout(section, "venv_timeout", "GE_VENV_TIMEOUT", defaults.venv_timeout)
+        ssl_verify = _boolean(section, "ssl_verify", "GE_SSL_VERIFY")
+        ca_bundle = _ca_bundle(section)
+        if not ssl_verify:
+            warn(
+                "TLS certificate verification is disabled (GE_SSL_VERIFY=false or "
+                "[defaults].ssl_verify = false in config.toml): ge, uv and micromamba "
+                "will accept any certificate"
+            )
 
         config = cls(
             root=root_path,
@@ -236,6 +297,8 @@ class Config:
             channels=channels,
             mamba_root=mamba_root,
             download_timeout=download_timeout,
+            ssl_verify=ssl_verify,
+            ca_bundle=ca_bundle,
             conda_packages={},
         )
         return config
@@ -261,6 +324,8 @@ class Config:
             "channels": list(self.channels),
             "mamba_root": str(self.mamba_root),
             "download_timeout": self.download_timeout,
+            "ssl_verify": self.ssl_verify,
+            "ca_bundle": self.ca_bundle,
             "solve_timeout": self.defaults.solve_timeout,
             "venv_timeout": self.defaults.venv_timeout,
             "config_file": str(self.config_path),

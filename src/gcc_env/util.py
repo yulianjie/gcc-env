@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -519,14 +520,57 @@ def _discard(path: Path) -> None:
         pass
 
 
-def _download_once(url: str, destination: Path, label: str, timeout: float) -> None:
+def ssl_context(*, verify: bool = True, ca_bundle: str | None = None) -> ssl.SSLContext | None:
+    """The TLS context ``urlopen`` should use; ``None`` keeps Python's default.
+
+    ``verify=False`` turns certificate and hostname checks off for intranets
+    behind self-signed certificates; ``ca_bundle`` trusts that PEM file instead
+    of the system store.  ``ssl.SSLError``/``OSError`` propagate when the bundle
+    cannot be loaded.
+    """
+    if not verify:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # check_hostname must be turned off before CERT_NONE is accepted.
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    return None
+
+
+def _is_certificate_error(exc: BaseException) -> bool:
+    """True when *exc* is a TLS trust failure (untrusted, mismatched or expired certificate)."""
+    reason = getattr(exc, "reason", None)
+    for candidate in (exc, reason):
+        if isinstance(candidate, ssl.SSLCertVerificationError):
+            return True
+    return "CERTIFICATE_VERIFY_FAILED" in str(exc)
+
+
+def _download_once(
+    url: str,
+    destination: Path,
+    label: str,
+    timeout: float,
+    *,
+    ssl_verify: bool = True,
+    ca_bundle: str | None = None,
+) -> None:
     request = urllib.request.Request(
         url,
         headers={"User-Agent": f"gcc-env/{_version_string()}"},
     )
+    try:
+        context = ssl_context(verify=ssl_verify, ca_bundle=ca_bundle)
+    except (OSError, ssl.SSLError) as exc:
+        raise DownloadError(
+            f"cannot load the CA bundle {ca_bundle}: {exc}",
+            hint="GE_CA_BUNDLE must be a PEM file with the CA certificates to trust.",
+        ) from exc
     temp = destination.with_name(destination.name + ".part")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
             total_header = response.headers.get("Content-Length")
             total = int(total_header) if total_header and total_header.isdigit() else 0
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -574,11 +618,16 @@ def _download_once(url: str, destination: Path, label: str, timeout: float) -> N
             info(detail)
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         _discard(temp)
-        raise DownloadError(
-            f"failed to download {url}: {exc}",
-            hint="Check your network connection or set an HTTPS proxy. "
-            "You can also pre-install micromamba/uv and put them on PATH.",
-        ) from exc
+        hint = (
+            "Check your network connection or set an HTTPS proxy. "
+            "You can also pre-install micromamba/uv and put them on PATH."
+        )
+        if ssl_verify and _is_certificate_error(exc):
+            hint += (
+                " The server's TLS certificate is not trusted: trust its issuer with "
+                "GE_CA_BUNDLE=<ca.pem>, or set GE_SSL_VERIFY=false on an isolated network."
+            )
+        raise DownloadError(f"failed to download {url}: {exc}", hint=hint) from exc
     except DownloadError:
         _discard(temp)
         raise
@@ -590,12 +639,16 @@ def download(
     label: str | None = None,
     *,
     timeout: float = 60.0,
+    ssl_verify: bool = True,
+    ca_bundle: str | None = None,
 ) -> Path:
     label = label or destination.name
     attempts = 2
     for attempt in range(1, attempts + 1):
         try:
-            _download_once(url, destination, label, timeout)
+            _download_once(
+                url, destination, label, timeout, ssl_verify=ssl_verify, ca_bundle=ca_bundle
+            )
             return destination
         except DownloadError:
             if attempt == attempts:

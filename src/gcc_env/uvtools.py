@@ -24,6 +24,13 @@ class Uv:
         # ge manages its own interpreters under ~/.ge/python; never let uv pick up
         # a system Python (an explicit user setting still wins).
         env.setdefault("UV_PYTHON_PREFERENCE", "only-managed")
+        # Self-signed intranet certificates: uv (rustls) trusts its bundled
+        # Mozilla roots, not the OS store, so a private CA must be named
+        # explicitly.  An explicit, narrower user setting still wins.
+        if not self.config.ssl_verify:
+            env.setdefault("UV_INSECURE_HOST", "*")
+        if self.config.ca_bundle:
+            env.setdefault("SSL_CERT_FILE", self.config.ca_bundle)
         return env
 
     def venv(self, destination: Path, python: str) -> Path:

@@ -41,6 +41,8 @@ _GE_VARS = (
     "GE_MICROMAMBA_VERSION",
     "GE_MICROMAMBA_SHA256",
     "GE_ALLOW_INSECURE_BOOTSTRAP_URL",
+    "GE_SSL_VERIFY",
+    "GE_CA_BUNDLE",
     "GE_DOWNLOAD_TIMEOUT",
     "GE_SOLVE_TIMEOUT",
     "GE_VENV_TIMEOUT",
@@ -121,12 +123,23 @@ class _FakeDownload:
         self.payload = payload
         self.leave_part = leave_part
         self.calls: list[tuple[str, Path, float | None]] = []
+        # (ssl_verify, ca_bundle) of every call, so the TLS policy's propagation
+        # can be checked without changing the ``calls`` tuple layout.
+        self.tls: list[tuple[bool, str | None]] = []
 
     def __call__(
-        self, url: str, destination: Path, label: str | None = None, *, timeout: float = 60.0
+        self,
+        url: str,
+        destination: Path,
+        label: str | None = None,
+        *,
+        timeout: float = 60.0,
+        ssl_verify: bool = True,
+        ca_bundle: str | None = None,
     ) -> Path:
         destination = Path(destination)
         self.calls.append((url, destination, timeout))
+        self.tls.append((ssl_verify, ca_bundle))
         if self.payload is None:
             raise DownloadError(f"unexpected download of {url}")
         shutil.copy2(self.payload, destination)
@@ -262,6 +275,27 @@ def test_download_without_pinned_checksum_warns_and_continues(
 
     assert "no pinned checksum" in capsys.readouterr().err
     assert config.uv_path.is_file()
+
+
+def test_fetch_and_install_passes_the_tls_policy_to_download(
+    config: Config, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sandbox_tmpdir: None
+) -> None:
+    payload_path, _payload = _fake_release("uv", config.platform, tmp_path)
+    key = config.platform.uv_target
+    monkeypatch.setitem(_PINNED["uv"]["sha256"], key, _sha256(payload_path.read_bytes()))
+    fake_download = _FakeDownload(payload_path)
+    monkeypatch.setattr(bootstrap_module, "download", fake_download)
+    _stub_run_capture(monkeypatch)
+
+    Bootstrap(config)._fetch_and_install("uv")
+    assert fake_download.tls == [(True, None)]  # the default: verify, system store
+
+    bundle = tmp_path / "corp-ca.pem"
+    bundle.write_text("# not parsed here; download is faked\n", encoding="utf-8")
+    config.ssl_verify = False
+    config.ca_bundle = str(bundle)
+    Bootstrap(config)._fetch_and_install("uv")
+    assert fake_download.tls[-1] == (False, str(bundle))
 
 
 def test_url_override_without_sha256_is_rejected_before_downloading(
@@ -585,6 +619,39 @@ def test_uv_env_keeps_explicit_user_preferences(
     assert env["UV_PYTHON_INSTALL_DIR"] == str(config.uv_python_dir)
 
 
+def test_uv_env_disables_tls_verification_when_asked(config: Config) -> None:
+    config.ssl_verify = False
+
+    env = uvtools_module.Uv(config, config.uv_path)._env()
+
+    # uv's --allow-insecure-host for every host: PyPI, managed Pythons, mirrors.
+    assert env["UV_INSECURE_HOST"] == "*"
+    assert "SSL_CERT_FILE" not in env
+
+
+def test_uv_env_trusts_the_ca_bundle_instead_of_the_bundled_roots(config: Config) -> None:
+    config.ca_bundle = "/etc/corp-ca/ca-bundle.pem"
+
+    env = uvtools_module.Uv(config, config.uv_path)._env()
+
+    assert env["SSL_CERT_FILE"] == "/etc/corp-ca/ca-bundle.pem"
+    assert "UV_INSECURE_HOST" not in env
+
+
+def test_uv_env_keeps_an_explicit_narrower_user_tls_setting(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config.ssl_verify = False
+    config.ca_bundle = "/etc/corp-ca/ca-bundle.pem"
+    monkeypatch.setenv("UV_INSECURE_HOST", "pypi.corp.example")
+    monkeypatch.setenv("SSL_CERT_FILE", "/other/ca.pem")
+
+    env = uvtools_module.Uv(config, config.uv_path)._env()
+
+    assert env["UV_INSECURE_HOST"] == "pypi.corp.example"
+    assert env["SSL_CERT_FILE"] == "/other/ca.pem"
+
+
 # -- 4. conda environment isolation ------------------------------------------
 
 
@@ -613,6 +680,36 @@ def test_conda_env_drops_inherited_conda_and_mamba_variables(
     assert env["CONDA_PKGS_DIRS"] == str(config.mamba_root / "pkgs")
     assert env["MAMBA_NO_BANNER"] == "1"
     assert env["GE_TEST_KEPT"] == "1"
+    assert "MAMBA_SSL_VERIFY" not in env  # verification stays on by default
+
+
+def test_conda_env_disables_tls_verification_when_asked(config: Config) -> None:
+    config.ssl_verify = False
+
+    # --no-rc ignores .condarc, so the MAMBA_SSL_VERIFY variable is the lever.
+    env = conda_module.Conda(config, config.micromamba_path)._env()
+
+    assert env["MAMBA_SSL_VERIFY"] == "false"
+
+
+def test_conda_env_trusts_the_ca_bundle_when_asked(config: Config) -> None:
+    config.ca_bundle = "/etc/corp-ca/ca-bundle.pem"
+
+    env = conda_module.Conda(config, config.micromamba_path)._env()
+
+    # libmamba's ssl_verify accepts a CA bundle path as well as false/true.
+    assert env["MAMBA_SSL_VERIFY"] == "/etc/corp-ca/ca-bundle.pem"
+
+
+def test_conda_env_ignores_an_inherited_mamba_ssl_verify(config: Config) -> None:
+    config.ssl_verify = False
+    conda = conda_module.Conda(config, config.micromamba_path)
+
+    # Whatever a user exported is stripped like every other MAMBA_* variable;
+    # only ge's own policy reaches the solver.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("MAMBA_SSL_VERIFY", "/somewhere/else.pem")
+        assert conda._env()["MAMBA_SSL_VERIFY"] == "false"
 
 
 # -- 5. timeouts ---------------------------------------------------------------
@@ -740,3 +837,17 @@ def test_describe_never_raises_on_invalid_overrides(monkeypatch: pytest.MonkeyPa
 
     assert summary["uv_sha256"] == "not-hex"
     assert summary["overrides"]["GE_UV_URL"] == "http://evil"
+
+
+def test_describe_lists_the_tls_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    bundle = tmp_path / "ca.pem"
+    bundle.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GE_SSL_VERIFY", "false")
+    monkeypatch.setenv("GE_CA_BUNDLE", str(bundle))
+
+    config = Config.load(tmp_path / "root")
+    assert config.ssl_verify is False
+    assert config.ca_bundle == str(bundle.resolve())
+    assert config.as_dict()["ssl_verify"] is False
+    assert config.as_dict()["ca_bundle"] == str(bundle.resolve())
+    assert set(describe(config.platform)["overrides"]) == {"GE_SSL_VERIFY", "GE_CA_BUNDLE"}

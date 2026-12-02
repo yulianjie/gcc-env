@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import ssl
 import stat
 import subprocess
 import sys
@@ -130,18 +131,28 @@ class _FakeResponse:
         return False
 
 
+class _UrlopenCalls(list):
+    """Timeouts of the ``urlopen`` calls plus the TLS context each one received."""
+
+    contexts: list[ssl.SSLContext | None]
+
+
 def _install_urlopen(
     monkeypatch: pytest.MonkeyPatch, responses: list[_FakeResponse] | Exception
-) -> list[int]:
+) -> _UrlopenCalls:
     """Serve fresh copies of *responses* (one per call) and count the calls."""
-    calls: list[int] = []
+    calls = _UrlopenCalls()
+    calls.contexts = []
     queue = list(responses) if isinstance(responses, list) else None
     failure = responses if isinstance(responses, Exception) else None
 
     def fake_urlopen(
-        request: urllib.request.Request, timeout: float | None = None
+        request: urllib.request.Request,
+        timeout: float | None = None,
+        context: ssl.SSLContext | None = None,
     ) -> _FakeResponse:
         calls.append(timeout or 0)
+        calls.contexts.append(context)
         if failure is not None:
             raise failure
         assert queue is not None
@@ -600,6 +611,113 @@ def test_download_wraps_network_errors_and_cleans_part_file(
     assert "boom" in info.value.message
     assert not destination.exists()
     assert not destination.with_name(destination.name + ".part").exists()
+
+
+def _system_ca_bundle(directory: Path) -> Path:
+    """A PEM bundle holding at least one real CA, taken from this machine's trust store."""
+    if sys.platform == "win32":
+        for der, encoding, _trust in ssl.enum_certificates("ROOT"):
+            if encoding == "x509_asn":
+                path = directory / "ca-bundle.pem"
+                path.write_text(ssl.DER_cert_to_PEM_cert(der), encoding="ascii")
+                return path
+        pytest.skip("no X.509 certificate in the Windows ROOT store")
+    default = ssl.get_default_verify_paths()
+    source = default.cafile or default.openssl_cafile
+    if not source or not Path(source).is_file():
+        pytest.skip("no system CA bundle file on this platform")
+    path = directory / "ca-bundle.pem"
+    path.write_bytes(Path(source).read_bytes())
+    return path
+
+
+def test_download_verifies_against_the_system_store_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _install_urlopen(monkeypatch, [_FakeResponse(b"abcde", "5")])
+
+    download("https://example.invalid/tool.tar.gz", tmp_path / "tool.tar.gz")
+
+    assert calls.contexts == [None]  # None: urllib builds its own verifying context
+    assert util.ssl_context() is None
+
+
+def test_download_skips_certificate_verification_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _install_urlopen(monkeypatch, [_FakeResponse(b"abcde", "5")])
+
+    download("https://self-signed.invalid/tool.tar.gz", tmp_path / "tool.tar.gz", ssl_verify=False)
+
+    (context,) = calls.contexts
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_NONE
+    assert context.check_hostname is False
+    assert (tmp_path / "tool.tar.gz").read_bytes() == b"abcde"
+
+
+def test_download_trusts_the_ca_bundle_instead_of_the_system_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = _system_ca_bundle(tmp_path)
+    calls = _install_urlopen(monkeypatch, [_FakeResponse(b"abcde", "5")])
+
+    download(
+        "https://intranet.invalid/tool.tar.gz", tmp_path / "tool.tar.gz", ca_bundle=str(bundle)
+    )
+
+    (context,) = calls.contexts
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert context.cert_store_stats()["x509_ca"] >= 1
+
+
+@pytest.mark.parametrize("content", ["not a certificate\n", "", "-----BEGIN CERTIFICATE-----\n"])
+def test_download_refuses_a_ca_bundle_it_cannot_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    broken = tmp_path / "ca.pem"
+    broken.write_text(content, encoding="ascii")
+    calls = _install_urlopen(monkeypatch, [])
+    destination = tmp_path / "tool.tar.gz"
+
+    with pytest.raises(DownloadError, match="cannot load the CA bundle") as info:
+        download("https://example.invalid/tool.tar.gz", destination, ca_bundle=str(broken))
+
+    assert str(broken) in info.value.message
+    assert "GE_CA_BUNDLE" in info.value.hint
+    assert calls.contexts == []  # rejected before any connection is attempted
+    assert not destination.with_name(destination.name + ".part").exists()
+
+
+def test_untrusted_certificate_is_reported_with_the_tls_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failure = urllib.error.URLError(
+        ssl.SSLCertVerificationError(18, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate")
+    )
+    _install_urlopen(monkeypatch, failure)
+
+    with pytest.raises(DownloadError, match="CERTIFICATE_VERIFY_FAILED") as info:
+        download("https://example.invalid/tool.tar.gz", tmp_path / "tool.tar.gz")
+
+    assert "GE_CA_BUNDLE=<ca.pem>" in info.value.hint
+    assert "GE_SSL_VERIFY=false" in info.value.hint
+
+
+def test_certificate_hint_is_not_offered_when_verification_is_already_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failure = urllib.error.URLError(
+        ssl.SSLCertVerificationError(18, "[SSL: CERTIFICATE_VERIFY_FAILED] expired")
+    )
+    _install_urlopen(monkeypatch, failure)
+
+    with pytest.raises(DownloadError) as info:
+        download("https://example.invalid/tool.tar.gz", tmp_path / "tool.tar.gz", ssl_verify=False)
+
+    assert "GE_SSL_VERIFY" not in info.value.hint
+    assert "Check your network connection" in info.value.hint
 
 
 # ---------------------------------------------------------------------------

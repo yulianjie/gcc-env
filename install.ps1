@@ -20,11 +20,15 @@
 #   GE_PYTHON_ARCHIVE=.\cpython-...-install_only.tar.gz   Use this CPython archive instead of downloading
 #   GE_PYTHON_URL=... GE_PYTHON_SHA256=...  Fetch CPython from a mirror (both required)
 #   GE_ALLOW_INSECURE_BOOTSTRAP_URL=1     Allow non-https:// override URLs (isolated networks)
+#   GE_SSL_VERIFY=false                   Skip TLS certificate verification (self-signed intranet certs)
+#   GE_CA_BUNDLE=~\corp-ca\ca-bundle.pem  Trust this PEM bundle in addition to the Windows store
 #   GE_FORCE=1                            Replace a launcher that this installer did not create
 #
 # Local files (GE_WHEEL, GE_PYTHON_ARCHIVE) are trusted as they are; the
 # matching *_SHA256 variable verifies them when set.  Upgrade by running the
 # installer again; uninstall by removing GE_STANDALONE_DIR and the launcher.
+# Archives are still verified against their SHA-256 digests when TLS
+# verification is skipped; only the identity of the server is then unproven.
 #
 # Errors are reported with `throw`, so `irm | iex` inside an interactive
 # PowerShell window does not close it; in `powershell -c` it sets exit code 1.
@@ -65,7 +69,33 @@ function Fetch($url, $destination, $label) {
 	Info "downloading $label"
 	$part = "$destination.part"
 	try {
-		Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
+		if ($tlsPolicy -and ($PSVersionTable.PSVersion.Major -ge 6)) {
+			# PowerShell 7's Invoke-WebRequest ignores the ServicePointManager
+			# callback (see the TLS section), so the policy rides on an
+			# HttpClient of our own; SocketsHttpHandler keeps the system proxy
+			# and protocol defaults that Invoke-WebRequest uses as well.
+			$handler = New-Object System.Net.Http.SocketsHttpHandler
+			$handler.SslOptions.RemoteCertificateValidationCallback = [GeTlsPolicy]::Callback()
+			$client = [System.Net.Http.HttpClient]::new($handler)
+			$client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+			try {
+				$response = $client.GetAsync($url).GetAwaiter().GetResult()
+				try {
+					if (-not $response.IsSuccessStatusCode) { throw "HTTP error $([int]$response.StatusCode)" }
+					$stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+					try {
+						$file = [System.IO.File]::Create($part)
+						try { $stream.CopyTo($file) } finally { $file.Dispose() }
+					}
+					finally { $stream.Dispose() }
+				}
+				finally { $response.Dispose() }
+			}
+			finally { $client.Dispose() }
+		}
+		else {
+			Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
+		}
 		Move-Item -Force -LiteralPath $part -Destination $destination
 	}
 	catch { Remove-Item -Force -LiteralPath $part -ErrorAction SilentlyContinue; Die "failed to download ${label}: $($_.Exception.Message)" }
@@ -148,6 +178,74 @@ if (-not (Get-Command tar -ErrorAction SilentlyContinue)) {
 }
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 Info "installing gcc-env for Windows x86_64 (standalone, no Python installation needed)"
+
+# ---- TLS --------------------------------------------------------------------
+# Intranets often serve GitHub mirrors or the wheel through a proxy with a
+# self-signed certificate.  GE_CA_BUNDLE trusts an issuer; GE_SSL_VERIFY=false
+# skips verification altogether (isolated networks only -- the SHA-256 pins
+# above still hold, only the server's identity goes unproven).
+$sslVerify = "$($env:GE_SSL_VERIFY)".Trim().ToLowerInvariant()
+$insecureTls = $sslVerify -in @('0', 'false', 'no', 'off')
+if (-not $insecureTls -and $sslVerify -notin @('', '1', 'true', 'yes', 'on')) {
+	Die "GE_SSL_VERIFY must be true or false, got '$($env:GE_SSL_VERIFY)'"
+}
+if ($insecureTls) { Warn 'TLS certificate verification is disabled (GE_SSL_VERIFY=false)' }
+# The PEM blocks of GE_CA_BUNDLE are decoded by hand so this also runs on
+# Windows PowerShell 5.1, which has no PEM parser.
+$caCertificates = New-Object System.Collections.Generic.List[System.Security.Cryptography.X509Certificates.X509Certificate2]
+if ($env:GE_CA_BUNDLE) {
+	$caBundle = Expand-Tilde $env:GE_CA_BUNDLE
+	if ($insecureTls) { Warn 'GE_CA_BUNDLE is ignored because GE_SSL_VERIFY=false' }
+	elseif (-not (Test-Path -LiteralPath $caBundle -PathType Leaf)) { Die "GE_CA_BUNDLE is not a file: $caBundle" }
+	else {
+		$pattern = '-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----'
+		foreach ($block in [regex]::Matches([System.IO.File]::ReadAllText($caBundle), $pattern, 'Singleline')) {
+			$caCertificates.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String(($block.Groups[1].Value -replace '\s', ''))))
+		}
+		if ($caCertificates.Count -eq 0) { Die "GE_CA_BUNDLE contains no PEM certificates: $caBundle" }
+		Info "trusting the CA bundle $caBundle for TLS"
+	}
+}
+# .NET calls the certificate validation callback on a worker thread, where no
+# PowerShell script can run, so the policy is a tiny compiled helper.  Windows
+# PowerShell 5.1 (Invoke-WebRequest over HttpWebRequest) reads it through
+# ServicePointManager; PowerShell 7 (Invoke-WebRequest over HttpClient) ignores
+# that callback and only offers the all-or-nothing -SkipCertificateCheck, so
+# Fetch builds its own HttpClient there and hands it the same helper.
+$tlsPolicy = $insecureTls -or $caCertificates.Count -gt 0
+if ($tlsPolicy) {
+	Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+public static class GeTlsPolicy {
+	public static X509Certificate2[] Trusted = new X509Certificate2[0];
+	public static bool AcceptAny = false;
+	public static bool Validate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
+		if (AcceptAny || errors == SslPolicyErrors.None) return true;
+		if (Trusted.Length == 0 || (errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0) return false;
+		// Rebuild the chain with the bundle as extra store.  AllowUnknownCertificateAuthority
+		// makes the build tolerate *any* root, so the trust anchor is checked below; private
+		// CAs rarely publish CRLs, so the rebuilt chain is not revoked-checked.
+		chain.ChainPolicy.ExtraStore.AddRange(Trusted);
+		chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+		chain.ChainPolicy.VerificationFlags |= X509VerificationFlags.AllowUnknownCertificateAuthority;
+		if (!chain.Build(new X509Certificate2(certificate)) || chain.ChainElements.Count == 0) return false;
+		X509Certificate2 root = chain.ChainElements[chain.ChainElements.Count - 1].Certificate;
+		foreach (X509Certificate2 trusted in Trusted) {
+			if (trusted.Thumbprint == root.Thumbprint) return true;
+		}
+		return false;
+	}
+	// Windows PowerShell 5.1 does not turn a static method into a delegate by itself.
+	public static RemoteCertificateValidationCallback Callback() { return Validate; }
+}
+'@
+	[GeTlsPolicy]::AcceptAny = $insecureTls
+	[GeTlsPolicy]::Trusted = $caCertificates.ToArray()
+	[Net.ServicePointManager]::ServerCertificateValidationCallback = [GeTlsPolicy]::Callback()
+}
 
 # ---- directories ------------------------------------------------------------
 $UserProfile = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }

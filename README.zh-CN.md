@@ -104,6 +104,9 @@ ge setup
 - `GE_PYTHON_URL` + `GE_PYTHON_SHA256` — 从镜像获取 CPython。
 - `GE_ALLOW_INSECURE_BOOTSTRAP_URL` — `1` 允许非 `https://` 的覆盖 URL（仅限
   隔离网络）。
+- `GE_SSL_VERIFY` — `false` 跳过所有下载的 TLS 证书校验（使用自签名证书的镜像；
+  仅限隔离网络）。
+- `GE_CA_BUNDLE` — 信任这个 PEM 证书包，而不是系统证书库。
 - `GE_FORCE` — `1` 替换并非由本安装器创建的 `ge` 启动器（例如来自
   `uv tool install` 的那个）。
 
@@ -148,8 +151,11 @@ micromamba 2.10.0——并在任何内容解压到 `~/.ge/bin` 之前用 SHA-256
 和/或 `GE_UV_VERSION`（`GE_MICROMAMBA_*` 同理），并**同时**提供对应的
 `GE_UV_SHA256`/`GE_MICROMAMBA_SHA256`：没有校验和的覆盖会在任何网络访问之前
 被拒绝。非 `https://` 的 URL 同样会被拒绝，除非设置
-`GE_ALLOW_INSECURE_BOOTSTRAP_URL=1`（仅限隔离网络）。`ge config` 会显示生效
-的钉住版本、校验和与覆盖项。
+`GE_ALLOW_INSECURE_BOOTSTRAP_URL=1`（仅限隔离网络）。`ge` 自己发起或委托出去的
+每一个 HTTPS 请求——自身的下载、uv 的 PyPI 与托管 Python 下载、micromamba 的
+conda-forge 下载——都会校验 TLS 证书；使用自签名证书的镜像通过 `GE_CA_BUNDLE`
+或 `GE_SSL_VERIFY=false` 来支持（见[自签名证书](#自签名证书内网与-tls-拦截代理)）。
+`ge config` 会显示生效的钉住版本、校验和与覆盖项。
 
 ## 快速开始
 
@@ -492,6 +498,7 @@ mamba_root = "~/.ge/mamba"  # 默认：<GE_ROOT>/mamba
 download_timeout = 60   # bootstrap 下载（GE_DOWNLOAD_TIMEOUT）
 solve_timeout = 3600    # conda 求解；期间 `ge create` 一直持有锁（GE_SOLVE_TIMEOUT）
 venv_timeout = 900      # 每一步 uv venv / uv pip install（GE_VENV_TIMEOUT）
+ssl_verify = true       # false 跳过 TLS 证书校验（GE_SSL_VERIFY）
 ```
 
 常用环境变量（优先于 `config.toml`）：
@@ -510,6 +517,8 @@ venv_timeout = 900      # 每一步 uv venv / uv pip install（GE_VENV_TIMEOUT�
 | `GE_UV_VERSION` / `GE_MICROMAMBA_VERSION` | 覆盖钉住的 bootstrap 版本；需要同时提供对应的 `*_SHA256`。 |
 | `GE_UV_SHA256` / `GE_MICROMAMBA_SHA256` | bootstrap 压缩包的预期 SHA-256（64 位十六进制；可带 `sha256:` 前缀）。 |
 | `GE_ALLOW_INSECURE_BOOTSTRAP_URL` | 设为 `1` 允许非 `https://` 的 bootstrap URL（仅限隔离网络）。 |
+| `GE_SSL_VERIFY` | 设为 `false` 关闭 ge、uv 和 micromamba 的 TLS 证书校验（仅限隔离网络；也可用 `[defaults].ssl_verify`）。 |
+| `GE_CA_BUNDLE` | 所有 HTTPS 请求信任的 PEM 证书包，替代系统证书库（也可用 `[defaults].ca_bundle`）。 |
 | `GE_NO_AUTO_ACTIVATE` | 在某个 shell 中设为 `1`，跳过该 shell 的全局自动激活。 |
 | `GE_PROMPT_MODIFIER` | `ge activate` 导出的 `"(name) "`，供提示符框架使用（见[全局激活与提示符](#全局激活与提示符)）；`ge deactivate` 会取消。 |
 | `NO_COLOR` / `GE_NO_COLOR` | 禁用 ANSI 颜色。 |
@@ -532,6 +541,36 @@ shell 变量）；`GE_SHELL` 标识 shell 方言——hook 在每次调用时注
 ```console
 GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge create gcc13
 ```
+
+### 自签名证书（内网与 TLS 拦截代理）
+
+`ge` 自己发起或委托出去的每一个 HTTPS 请求都会校验服务器证书：自身的
+bootstrap 下载、uv 的 PyPI 与托管 Python 下载、micromamba 的 conda-forge
+下载，以及独立安装器。如果所在网络的代理或镜像使用自签名或私有 CA 签发的
+证书，可以信任其签发者——这是推荐做法，一切仍处于校验状态：
+
+```console
+GE_CA_BUNDLE=/etc/corp-ca/ca-bundle.pem ge setup
+```
+
+或者，仅在隔离网络中，完全跳过校验：
+
+```console
+GE_SSL_VERIFY=false ge setup
+```
+
+两者会自动应用到 uv 和 micromamba：`ge` 为 uv 导出 `UV_INSECURE_HOST=*` 或
+`SSL_CERT_FILE`，为 micromamba 导出 `MAMBA_SSL_VERIFY=false` 或证书包路径
+（`--no-rc` 不会屏蔽这些变量）。它们可以持久化到 `config.toml`
+（`ca_bundle = "/etc/corp-ca/ca-bundle.pem"`、`ssl_verify = false`）供 `ge`
+使用；安装器读取同样的变量；`ge config` 会在 `tls verify` / `ca bundle`
+下打印该策略。只要校验被关闭，就会打印一条警告。即使 TLS 未校验，钉住的
+SHA-256 摘要仍会保护 bootstrap 压缩包；此时唯一没有证明的是服务器的身份。
+对 ge、uv、micromamba、curl 和 wget 而言，证书包就是全部信任库，因此如果机器
+还能直接访问 PyPI 或 conda-forge，请把公共根证书也包含进去（Windows 安装器
+则是在系统证书库之上追加）。注意 uv 默认不会读取操作系统的证书库（设置
+`UV_SYSTEM_CERTS=true` 可开启），所以只把 CA 装进系统证书库并不足以让
+`uv pip install` 工作。
 
 ## 平台说明
 

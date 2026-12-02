@@ -611,6 +611,29 @@ def test_config_json_is_unchanged_and_has_the_bootstrap_key(cli_root: Path, caps
     assert captured.err == ""  # no human-readable output mixed in
 
 
+def test_config_reports_the_tls_policy(
+    cli_root: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+    assert "tls verify       : on" in out
+    assert "ca bundle        : -" in out
+    for name in ("GE_SSL_VERIFY", "GE_CA_BUNDLE"):
+        assert name in out  # the footer names every variable ge reads
+
+    bundle = cli_root / "corp-ca.pem"
+    bundle.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GE_CA_BUNDLE", str(bundle))
+    monkeypatch.setenv("GE_SSL_VERIFY", "false")
+
+    assert main(["config"]) == 0
+    captured = capsys.readouterr()
+    assert "tls verify       : off (insecure)" in captured.out
+    assert f"ca bundle        : {bundle.resolve()}" in captured.out
+    assert "    GE_SSL_VERIFY=false" in captured.out  # listed under overrides
+    assert "TLS certificate verification is disabled" in captured.err
+
+
 # ---------------------------------------------------------------------------
 # 7. ge remove hint and ge bundle --dest help
 # ---------------------------------------------------------------------------

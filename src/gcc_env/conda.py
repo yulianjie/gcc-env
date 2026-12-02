@@ -40,6 +40,12 @@ class Conda:
         env["MAMBA_ROOT_PREFIX"] = str(self.config.mamba_root)
         env["CONDA_PKGS_DIRS"] = str(Path(self.config.mamba_root) / "pkgs")
         env["MAMBA_NO_BANNER"] = "1"
+        # --no-rc skips .condarc but not MAMBA_* variables; libmamba's ssl_verify
+        # accepts "false" (no verification) or the path of a CA bundle.
+        if not self.config.ssl_verify:
+            env["MAMBA_SSL_VERIFY"] = "false"
+        elif self.config.ca_bundle:
+            env["MAMBA_SSL_VERIFY"] = self.config.ca_bundle
         return env
 
     def create(self, prefix: Path, packages: list[str]) -> None:

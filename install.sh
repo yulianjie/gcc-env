@@ -21,11 +21,15 @@
 #   GE_PYTHON_ARCHIVE=./cpython-...-install_only.tar.gz  Use this CPython archive instead of downloading
 #   GE_PYTHON_URL=... GE_PYTHON_SHA256=...  Fetch CPython from a mirror (both required)
 #   GE_ALLOW_INSECURE_BOOTSTRAP_URL=1     Allow non-https:// override URLs (isolated networks)
+#   GE_SSL_VERIFY=false                   Skip TLS certificate verification (self-signed intranet certs)
+#   GE_CA_BUNDLE=~/corp-ca/ca-bundle.pem  Trust this PEM bundle instead of the system store
 #   GE_FORCE=1                            Replace a launcher that this installer did not create
 #
 # Local files (GE_WHEEL, GE_PYTHON_ARCHIVE) are trusted as they are; the
 # matching *_SHA256 variable verifies them when set.  Upgrade by running the
 # installer again; uninstall by removing GE_STANDALONE_DIR and the launcher.
+# Archives are still verified against their SHA-256 digests when TLS
+# verification is skipped; only the identity of the server is then unproven.
 
 set -eu
 
@@ -129,16 +133,44 @@ else
 	die "sha256sum, shasum or openssl is required (none is installed)"
 fi
 
+# ---- TLS --------------------------------------------------------------------
+# Intranets often serve GitHub mirrors or the wheel through a proxy with a
+# self-signed certificate.  GE_CA_BUNDLE trusts an issuer; GE_SSL_VERIFY=false
+# skips verification altogether (isolated networks only -- the SHA-256 pins
+# above still hold, only the server's identity goes unproven).
+tls_insecure=""
+case "$(printf '%s' "${GE_SSL_VERIFY:-true}" | tr '[:upper:]' '[:lower:]')" in
+	1 | true | yes | on) ;;
+	0 | false | no | off)
+		tls_insecure="1"
+		warn "TLS certificate verification is disabled (GE_SSL_VERIFY=false)"
+		;;
+	*) die "GE_SSL_VERIFY must be true or false, got '${GE_SSL_VERIFY}'" ;;
+esac
+if [ -n "${GE_CA_BUNDLE:-}" ]; then
+	GE_CA_BUNDLE="$(expand_tilde "$GE_CA_BUNDLE")"
+	if [ -n "$tls_insecure" ]; then warn "GE_CA_BUNDLE is ignored because GE_SSL_VERIFY=false"
+	elif [ ! -f "$GE_CA_BUNDLE" ]; then die "GE_CA_BUNDLE is not a file: $GE_CA_BUNDLE"
+	else info "trusting the CA bundle $GE_CA_BUNDLE for TLS"; fi
+fi
+
 fetch() { # fetch URL DEST LABEL -- downloads to DEST.part and moves it into place
+	url="$1" dest="$2"
 	info "downloading $3"
 	if [ "$FETCH" = "curl" ]; then
 		# -f: an HTTP error must not be saved as the archive.  curl only shows
 		# its progress meter when stderr is a terminal.
-		curl -fL --retry 3 --connect-timeout 15 -o "$2.part" "$1"
+		set -- -fL --retry 3 --connect-timeout 15
+		if [ -n "$tls_insecure" ]; then set -- "$@" -k
+		elif [ -n "${GE_CA_BUNDLE:-}" ]; then set -- "$@" --cacert "$GE_CA_BUNDLE"; fi
+		curl "$@" -o "$dest.part" "$url"
 	else
-		wget -q --tries=3 -O "$2.part" "$1"
+		set -- -q --tries=3
+		if [ -n "$tls_insecure" ]; then set -- "$@" --no-check-certificate
+		elif [ -n "${GE_CA_BUNDLE:-}" ]; then set -- "$@" --ca-certificate "$GE_CA_BUNDLE"; fi
+		wget "$@" -O "$dest.part" "$url"
 	fi
-	mv -f "$2.part" "$2"
+	mv -f "$dest.part" "$dest"
 }
 
 sha256() { # sha256 FILE -> lowercase hex digest
