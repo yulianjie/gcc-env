@@ -9,10 +9,13 @@ import goes through the real transactional build, metadata and shims.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
+import ssl
 import tarfile
+import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -1138,6 +1141,79 @@ def test_fetch_verified_checks_the_digest_and_removes_bad_downloads(
     digest = hashlib.sha256(b"truncated").hexdigest()
     assert pack_module.fetch_verified(url, destination, digest, config=config) == destination
     assert calls == []
+
+
+class _JsonResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _JsonResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+def test_fetch_json_honours_the_tls_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(tmp_path, current_platform())
+    contexts: list[ssl.SSLContext | None] = []
+
+    def fake_urlopen(request, timeout=None, context=None):
+        contexts.append(context)
+        return _JsonResponse(b'{"name": "cmake"}')
+
+    monkeypatch.setattr(pack_module, "urlopen", fake_urlopen)
+    url = "https://pypi.example.invalid/pypi/cmake/3.30.0/json"
+
+    assert pack_module._fetch_json(url, config=config) == {"name": "cmake"}
+    assert contexts == [None]  # Python's own verifying context
+
+    config.ssl_verify = False
+    assert pack_module._fetch_json(url, config=config) == {"name": "cmake"}
+    assert contexts[-1].verify_mode == ssl.CERT_NONE
+
+
+def test_fetch_json_reports_an_untrusted_certificate_with_the_tls_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path, current_platform())
+    failure = urllib.error.URLError(
+        ssl.SSLCertVerificationError(18, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate")
+    )
+
+    def fake_urlopen(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(pack_module, "urlopen", fake_urlopen)
+    url = "https://pypi.example.invalid/pypi/cmake/3.30.0/json"
+
+    with pytest.raises(DownloadError, match="CERTIFICATE_VERIFY_FAILED") as excinfo:
+        pack_module._fetch_json(url, config=config)
+    # The same advice as every other download, next to the pack-specific one.
+    assert "GE_CA_BUNDLE=<ca.pem>" in excinfo.value.hint
+    assert "--no-python" in excinfo.value.hint
+
+    # With verification already off the advice is not offered again.
+    config.ssl_verify = False
+    with pytest.raises(DownloadError) as excinfo:
+        pack_module._fetch_json(url, config=config)
+    assert "GE_SSL_VERIFY" not in excinfo.value.hint
+
+
+def test_fetch_json_wraps_a_broken_http_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path, current_platform())
+
+    def fake_urlopen(*args, **kwargs):
+        raise http.client.BadStatusLine("garbage")
+
+    monkeypatch.setattr(pack_module, "urlopen", fake_urlopen)
+    with pytest.raises(DownloadError, match="failed to fetch"):
+        pack_module._fetch_json("https://pypi.example.invalid/x", config=config)
 
 
 # ---------------------------------------------------------------------------

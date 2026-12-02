@@ -570,8 +570,9 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 ### 自签名证书（内网与 TLS 拦截代理）
 
 `ge` 自己发起或委托出去的每一个 HTTPS 请求都会校验服务器证书：自身的
-bootstrap 下载、uv 的 PyPI 与托管 Python 下载、micromamba 的 conda-forge
-下载，以及独立安装器。如果所在网络的代理或镜像使用自签名或私有 CA 签发的
+bootstrap 下载、`ge pack` 获取的 PyPI 元数据、wheel、解释器与引擎压缩包、
+uv 的 PyPI 与托管 Python 下载、micromamba 的 conda-forge 下载，以及独立
+安装器。如果所在网络的代理或镜像使用自签名或私有 CA 签发的
 证书，可以信任其签发者——这是推荐做法，一切仍处于校验状态：
 
 ```console
@@ -643,6 +644,13 @@ wheel 标签解析 `--tools`，再从 PyPI 拉取匹配的 wheel；最后附上�
 （后缀 `.zip` 则写 zip；给目录则在其中使用默认文件名），`--name` 指定压缩包
 里记录的环境名；`--no-python` 省略解释器和 wheel，`--no-engines` 省略
 micromamba/uv 压缩包。
+
+打包机访问 conda-forge、PyPI 和 GitHub 时使用与 `ge create` 相同的设置：
+`GE_CONDA_CHANNELS` 让试算（dry-run）求解指向 conda 镜像，uv 自己的
+`UV_DEFAULT_INDEX` 让 `uv pip compile` 指向 PyPI 镜像；代理或镜像使用自签名
+证书时，和其他下载一样通过 `GE_CA_BUNDLE` / `GE_SSL_VERIFY` 处理（见
+[自签名证书](#自签名证书内网与-tls-拦截代理)）。`ge import` 不需要其中任何
+一项：它从不建立网络连接。
 
 `ge import`（别名 `ge unpack`）不需要网络：
 

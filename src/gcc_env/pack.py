@@ -28,6 +28,7 @@ wheels with ``uv pip install --no-index``.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -49,6 +50,7 @@ from .errors import DownloadError, EnvError, UsageError
 from .platforms import KNOWN_SUBDIRS, Platform, platform_from_subdir
 from .util import (
     download,
+    download_hint,
     format_bytes,
     info,
     read_json,
@@ -353,10 +355,15 @@ def _fetch_json(url: str, *, config: Config) -> dict:
     try:
         with urlopen(request, timeout=config.download_timeout, context=context) as response:
             data = json.loads(response.read().decode("utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         raise DownloadError(
             f"failed to fetch {url}: {exc}",
-            hint="Check your network connection, or pass --no-python to skip the Python tooling.",
+            hint=download_hint(
+                exc,
+                ssl_verify=config.ssl_verify,
+                hint="Check your network connection, or pass --no-python to skip the "
+                "Python tooling.",
+            ),
         ) from exc
     if not isinstance(data, dict):
         raise DownloadError(f"{url} did not return a JSON object")

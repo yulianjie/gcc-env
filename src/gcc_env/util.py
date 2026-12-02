@@ -616,6 +616,24 @@ def _is_certificate_error(exc: BaseException) -> bool:
     return "CERTIFICATE_VERIFY_FAILED" in str(exc)
 
 
+def download_hint(exc: BaseException, *, ssl_verify: bool = True, hint: str | None = None) -> str:
+    """The hint for a failed download, naming the TLS knobs when a certificate was rejected.
+
+    Every HTTPS fetch of ge (bootstrap archives, ``ge pack``'s PyPI metadata and
+    wheels) shares this, so the advice is the same wherever the failure surfaces.
+    """
+    text = hint or (
+        "Check your network connection or set an HTTPS proxy. "
+        "You can also pre-install micromamba/uv and put them on PATH."
+    )
+    if ssl_verify and _is_certificate_error(exc):
+        text += (
+            " The server's TLS certificate is not trusted: trust its issuer with "
+            "GE_CA_BUNDLE=<ca.pem>, or set GE_SSL_VERIFY=false on an isolated network."
+        )
+    return text
+
+
 def _download_once(
     url: str,
     destination: Path,
@@ -686,16 +704,9 @@ def _download_once(
             info(detail)
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         _discard(temp)
-        hint = (
-            "Check your network connection or set an HTTPS proxy. "
-            "You can also pre-install micromamba/uv and put them on PATH."
-        )
-        if ssl_verify and _is_certificate_error(exc):
-            hint += (
-                " The server's TLS certificate is not trusted: trust its issuer with "
-                "GE_CA_BUNDLE=<ca.pem>, or set GE_SSL_VERIFY=false on an isolated network."
-            )
-        raise DownloadError(f"failed to download {url}: {exc}", hint=hint) from exc
+        raise DownloadError(
+            f"failed to download {url}: {exc}", hint=download_hint(exc, ssl_verify=ssl_verify)
+        ) from exc
     except DownloadError:
         _discard(temp)
         raise

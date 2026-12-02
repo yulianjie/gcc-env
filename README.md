@@ -621,7 +621,8 @@ GE_CONDA_CHANNELS="https://mirrors.example.edu/conda-forge,conda-forge" ge creat
 ### Self-signed certificates (intranets and TLS-inspecting proxies)
 
 Every HTTPS request `ge` makes or delegates verifies the server's certificate:
-its own bootstrap downloads, uv's PyPI and managed-Python downloads,
+its own bootstrap downloads, the PyPI metadata, wheels, interpreter and engine
+archives that `ge pack` fetches, uv's PyPI and managed-Python downloads,
 micromamba's conda-forge downloads, and the standalone installers. On a network
 whose proxy or mirror presents a self-signed or privately issued certificate,
 either trust the issuer — the preferred fix, since everything stays verified:
@@ -701,6 +702,14 @@ on macOS, for instance). `-o` picks the archive (a `.zip` suffix writes a zip
 file, a directory receives the default name) and `--name` the environment
 name recorded in it; `--no-python` leaves out the interpreter and wheels,
 `--no-engines` the micromamba/uv archives.
+
+The packing machine reaches conda-forge, PyPI and GitHub with the same
+settings as `ge create`: `GE_CONDA_CHANNELS` points the dry-run solve at a
+conda mirror, uv's own `UV_DEFAULT_INDEX` points `uv pip compile` at a PyPI
+mirror, and a proxy or mirror behind a self-signed certificate is handled by
+`GE_CA_BUNDLE` / `GE_SSL_VERIFY` like every other download (see
+[Self-signed certificates](#self-signed-certificates-intranets-and-tls-inspecting-proxies)).
+`ge import` needs none of these: it never opens a connection.
 
 `ge import` (alias `ge unpack`) needs no network access:
 
