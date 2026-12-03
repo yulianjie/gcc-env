@@ -3,7 +3,7 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/yulianjie/gcc-env/actions/workflows/ci.yml/badge.svg)](https://github.com/yulianjie/gcc-env/actions/workflows/ci.yml)
-[![Release](https://github.com/yulianjie/gcc-env/actions/workflows/release.yml/badge.svg)](https://github.com/yulianjie/gcc-env/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/yulianjie/gcc-env)](https://github.com/yulianjie/gcc-env/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **任意版本的 GCC，在 Linux、macOS 或 Windows 上一条命令安装，各版本相互隔离，编出的二进制能在别的机器上直接运行。**
