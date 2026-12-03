@@ -57,6 +57,7 @@ packages = ["src/gcc_env"]
 include = [
   "/src",
   "/tests",
+  "/docs",
   "/README.md",
   "/README.zh-CN.md",
   "/LICENSE",

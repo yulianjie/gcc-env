@@ -6,8 +6,8 @@ pinned CPython from python-build-standalone plus the gcc-env wheel, verify
 both against SHA-256 digests and build ``~/.ge/standalone`` plus a launcher.
 The scripts are deliberately self-contained (they are piped into ``sh`` or
 ``iex``), so the pins live inside them; these tests keep the two copies, the
-platform table in ``platforms.py``, ``pyproject.toml`` and the READMEs in
-step.  The end-to-end run lives in ``test_integration.py`` and in CI.
+platform table in ``platforms.py``, ``pyproject.toml`` and the documentation
+in step.  The end-to-end run lives in ``test_integration.py`` and in CI.
 """
 
 from __future__ import annotations
@@ -23,11 +23,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = ROOT / "install.sh"
 INSTALL_PS1 = ROOT / "install.ps1"
-README_EN = ROOT / "README.md"
-README_ZH = ROOT / "README.zh-CN.md"
+DOCS = ROOT / "docs"
 PYPROJECT = ROOT / "pyproject.toml"
 
-BOTH_READMES = pytest.mark.parametrize("readme", [README_EN, README_ZH], ids=["en", "zh"])
+# Every page exists in English and in Chinese; ``suffix`` selects the language.
+BOTH_LANGUAGES = pytest.mark.parametrize("suffix", ["", ".zh-CN"], ids=["en", "zh"])
 
 _SH_PIN = re.compile(r'^\s*([a-z0-9_]+-[a-z0-9_+-]+)\) echo "([0-9a-f]{64})" ;;$', re.M)
 _SH_VERSION = {
@@ -46,7 +46,8 @@ _PLATFORM_ROW = re.compile(r'"[\w-]+": \("(\w+)", "\w+", "([^"]+)", "[^"]*"\)')
 _GE_NAME = re.compile(r"\bGE_[A-Z0-9_]+\b")
 
 # Every knob the installers read.  The scripts must agree with each other and
-# the READMEs must mention each one, because `curl | sh` takes no arguments.
+# the installation guide must mention each one, because `curl | sh` takes no
+# arguments.
 INSTALLER_VARIABLES = {
     "GE_VERSION",
     "GE_ROOT",
@@ -171,19 +172,30 @@ def test_installers_expose_the_same_environment_variables() -> None:
     )
 
 
-@BOTH_READMES
-def test_readme_documents_the_standalone_installer(readme: Path) -> None:
-    text = _read(readme)
+@BOTH_LANGUAGES
+def test_readme_links_the_standalone_installer(suffix: str) -> None:
+    text = _read(ROOT / f"README{suffix}.md")
     for name in (
         "https://raw.githubusercontent.com/yulianjie/gcc-env/main/install.sh",
         "https://raw.githubusercontent.com/yulianjie/gcc-env/main/install.ps1",
     ):
-        assert name in text, f"{readme.name} does not link {name}"
+        assert name in text, f"README{suffix}.md does not link {name}"
+
+
+@BOTH_LANGUAGES
+def test_installation_guide_documents_every_installer_variable(suffix: str) -> None:
+    guide = DOCS / f"installation{suffix}.md"
+    text = _read(guide)
     for variable in INSTALLER_VARIABLES:
-        assert f"`{variable}`" in text, f"{readme.name} does not document {variable}"
+        assert f"`{variable}`" in text, f"{guide.name} does not document {variable}"
+
+
+@BOTH_LANGUAGES
+def test_layout_lists_the_standalone_directory(suffix: str) -> None:
     # The ~/.ge layout tree lists the directory the installer creates.
-    assert re.search(r"^[├└]── standalone/", text, re.M), (
-        f"{readme.name} omits standalone/ from the layout"
+    guide = DOCS / f"how-it-works{suffix}.md"
+    assert re.search(r"^[├└]── standalone/", _read(guide), re.M), (
+        f"{guide.name} omits standalone/ from the layout"
     )
 
 
